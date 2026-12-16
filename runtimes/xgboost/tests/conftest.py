@@ -3,6 +3,7 @@ import os
 import asyncio
 import numpy as np
 import xgboost as xgb
+from collections.abc import AsyncIterator
 
 from mlserver.settings import ModelSettings, ModelParameters
 from mlserver.types import InferenceRequest
@@ -73,11 +74,13 @@ def model_settings(model_uri: str) -> ModelSettings:
 
 
 @pytest.fixture
-async def model(model_settings: ModelSettings) -> XGBoostModel:
+async def model(model_settings: ModelSettings) -> AsyncIterator[XGBoostModel]:
     model = XGBoostModel(model_settings)
-    model.ready = await model.load()
-
-    return model
+    try:
+        model.ready = await model.load()
+        yield model
+    finally:
+        await model.unload()
 
 
 @pytest.fixture

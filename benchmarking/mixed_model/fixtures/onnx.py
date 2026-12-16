@@ -10,18 +10,11 @@ import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
 
+from .common import create_repository, write_scenario
+
+
 def generate(directory: Path, cuda: bool, width: int = 2048) -> None:
-    directory.mkdir(parents=True, exist_ok=False)
-    repo = directory / "models"
-    repo.mkdir()
-    (repo / "settings.json").write_text(
-        json.dumps(
-            {
-                "load_models_at_startup": False,
-                "parallel_workers": 1,
-            }
-        )
-    )
+    repo = create_repository(directory)
     models = []
     for name, multiplier in (("w1-a", 2), ("w1-b", 3)):
         folder = repo / name
@@ -85,29 +78,26 @@ def generate(directory: Path, cuda: bool, width: int = 2048) -> None:
         )
     packages = ["mlserver", "mlserver-onnx", "onnx"]
     packages.extend(importlib.metadata.packages_distributions().get("onnxruntime", []))
-    config = dict(
-        rate=60,
-        duration_s=6,
-        warmup_s=1,
-        concurrency=8,
-        deadline_s=2,
-        seed=17,
-        models=models,
-        initial_load=["w1-a"],
+    write_scenario(
+        directory,
+        models,
         deployment={
             "workers": 1,
             "execution_options": extra,
             "tensor_width": width,
             "packages": {n: importlib.metadata.version(n) for n in packages},
         },
-        actions=[{"at_s": 1, "operation": "load", "model": "w1-b"}],
     )
-    (directory / "scenario.json").write_text(json.dumps(config, indent=2))
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Generate a reproducible fixture from the command line."""
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("directory", type=Path)
     cli.add_argument("--cuda", action="store_true")
     args = cli.parse_args()
     generate(args.directory, args.cuda)
+
+
+if __name__ == "__main__":
+    main()

@@ -7,7 +7,7 @@ from .inference_capacity import InferenceCapacity
 from .model import MLModel
 from .settings import Settings, ModelSettings, log_runtime_security_mode
 from .logging import configure_logger
-from .registry import MultiModelRegistry
+from .registry import MultiModelRegistry, _is_load_interrupted
 from .handlers import DataPlane, ModelRepositoryHandlers
 from .parallel import InferencePoolRegistry
 from .batching import load_batching, unload_batching
@@ -190,12 +190,43 @@ class MLServer:
             # Then await the server tasks throughout the lifetime of MLServer
             await asyncio.gather(*self._server_tasks)
             await self._wait_for_shutdown()
-        except (Exception, asyncio.CancelledError) as start_error:
+        except (Exception, asyncio.CancelledError, BaseExceptionGroup) as start_error:
+            caller = asyncio.current_task()
+            interrupted = _is_load_interrupted(start_error)
+            if (
+                interrupted
+                and not self._live
+                and self._stop_result is not None
+                and caller is not None
+                and not caller.cancelling()
+            ):
+                # stop() interrupted a startup load, rather than a caller
+                # cancelling start(). Join the shutdown result so a clean signal
+                # stop exits cleanly and cleanup failures still propagate.
+                shutdown_error = None
+                try:
+                    await self._wait_for_shutdown()
+                except Exception as error:
+                    shutdown_error = error
+                # gather() reports only the first startup outcome. Shutdown
+                # joins the siblings; a later genuine load failure must still
+                # fail startup, including when shutdown itself also failed.
+                for task in self._startup_model_tasks:
+                    if task.done() and not task.cancelled():
+                        error = task.exception()
+                        if error is not None and not _is_load_interrupted(error):
+                            start_error = error
+                            break
+                else:
+                    if shutdown_error is not None:
+                        raise shutdown_error
+                    return
             if isinstance(start_error, asyncio.CancelledError):
                 logger.info("Server startup was cancelled. Shutting down...")
             else:
-                logger.exception(
-                    "A failure occurred during server startup. Shutting down..."
+                logger.error(
+                    "A failure occurred during server startup. Shutting down...",
+                    exc_info=start_error,
                 )
             try:
                 if self._live:
@@ -204,7 +235,7 @@ class MLServer:
                     await self._wait_for_shutdown()
             except (Exception, asyncio.CancelledError):
                 logger.error("Failed while shutting down after startup failure")
-            raise
+            raise start_error
         finally:
             self._startup_model_tasks.clear()
             self._server_tasks.clear()
@@ -263,7 +294,15 @@ class MLServer:
         """Close admission, drain accepted inference, and stop server resources.
 
         Startup loads receive cancellation and remain owned until they settle.
+        The registry's active load task cannot await its own shutdown; reject
+        that call before changing state. A hook can schedule shutdown separately
+        and return without awaiting it.
         """
+        if asyncio.current_task() in self._model_registry._load_tasks:
+            raise RuntimeError(
+                "Cannot stop MLServer from an active model load; schedule "
+                "shutdown in a separate task and return from the load hook"
+            )
         if self._shutdown_complete:
             return
         self._live = False
@@ -275,7 +314,7 @@ class MLServer:
         try:
             self._stop_task = asyncio.current_task()
             admission = self._model_registry._admission
-            admission.closed = True
+            self._model_registry.stop_loading()
             if self._shutdown_deadline is None:
                 loop = asyncio.get_running_loop()
                 self._shutdown_deadline = (
@@ -380,6 +419,16 @@ class MLServer:
             except Exception as e:
                 logger.error("Failed to stop metrics server", exc_info=True)
                 stop_errors.append(e)
+
+        # Startup/transport callers can finish after timing out while native
+        # preparation continues. Join its retained cleanup without cancelling
+        # the owner or claiming successful shutdown at the waiting deadline.
+        try:
+            async with asyncio.timeout(self._settings.shutdown_cleanup_timeout):
+                await self._model_registry.wait_for_load_cleanup()
+        except Exception as e:
+            logger.error("Model preparation cleanup did not finish", exc_info=True)
+            stop_errors.append(e)
 
         if stop_errors:
             raise stop_errors[0]

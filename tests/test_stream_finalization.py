@@ -25,7 +25,7 @@ from mlserver.server import MLServer
 from mlserver.settings import ModelSettings, Settings
 from mlserver.types import InferenceRequest
 from .fixtures import SumModel
-from .test_inference_drain import wait_for_startup
+from .utils import wait_for_startup
 from .utils import wait_for_event_or_task
 
 

@@ -29,12 +29,15 @@ requirements and defaults.
 `model_operation_timeout` covers an accepted model lifecycle operation, including
 draining inference before replacement or unload. Server shutdown gives accepted
 inference across all models a separate `shutdown_drain_timeout` window, defaulting
-to 60 seconds. After transports and workers stop, retained inference and iterator
-cleanup have an independent `shutdown_cleanup_timeout` window, also defaulting
-to 60 seconds. Resource shutdown errors or expiry of that window fail shutdown.
+to 60 seconds. After transports and workers stop, retained model preparation
+cleanup and inference/iterator cleanup have separate waits, each bounded by
+`shutdown_cleanup_timeout` (default 60 seconds). This is not a combined deadline
+for both waits or for the whole shutdown. Resource shutdown errors or expiry of
+either cleanup wait fail shutdown.
 The cleanup timeout bounds the server's wait, not CLI or process termination:
-`asyncio.run()` still cancels and joins pending tasks, so finalizers that defer
-cancellation can keep the CLI alive beyond this timeout. See the
+`asyncio.run()` still cancels and joins pending tasks, so native preparation and
+finalizers that defer cancellation can keep the CLI alive beyond this timeout.
+See [model preparation](../engineering/model-preparation.md) and the
 [inference draining policy](../engineering/api.md#draining-inference-during-model-changes-and-shutdown).
 
 ## Settings

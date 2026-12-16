@@ -21,6 +21,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from grpc import StatusCode, aio
 
+from benchmarking.mixed_model.preparation import _configure_trial
 from benchmarking.mixed_model.report import summary
 from benchmarking.mixed_model.run import Scenario, check_output, database, main, run
 from benchmarking.mixed_model.transport import GrpcCalls, failure
@@ -36,6 +37,58 @@ from mlserver.registry import MultiModelRegistry
 from mlserver.rest.app import create_app
 from mlserver.settings import ModelParameters, ModelSettings
 from mlserver.types import ResponseOutput
+
+
+@pytest.fixture
+def preparation_fixture(tmp_path):
+    fixture = tmp_path / "fixture"
+    model = fixture / "models" / "w1-a"
+    model.mkdir(parents=True)
+    (model.parent / "settings.json").write_text("{}")
+    (model / "model-settings.json").write_text('{"parameters": {}}')
+    (fixture / "scenario.json").write_text(
+        json.dumps({"deployment": {}, "models": [{"name": "w1-a"}]})
+    )
+    return fixture
+
+
+@pytest.mark.parametrize("escape", ["absolute", "parent"])
+def test_preparation_rejects_model_settings_outside_trial(
+    tmp_path, preparation_fixture, escape
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    settings = outside / "model-settings.json"
+    original = b'{"parameters": {"preparation_thread": false}}'
+    settings.write_bytes(original)
+    name = str(outside) if escape == "absolute" else "../../outside"
+    (preparation_fixture / "scenario.json").write_text(
+        json.dumps({"deployment": {}, "models": [{"name": name}]})
+    )
+
+    with pytest.raises(ValueError, match="Model settings escape the trial repository"):
+        _configure_trial(tmp_path / "trial", "cpu", 0, "thread", preparation_fixture)
+
+    assert settings.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["sync", "thread", "groups"])
+def test_preparation_configures_generated_model_name(
+    tmp_path, preparation_fixture, mode
+):
+    trial = tmp_path / "trial"
+    _configure_trial(trial, "cpu", 0, mode, preparation_fixture)
+
+    settings = json.loads(
+        (trial / "models" / "w1-a" / "model-settings.json").read_text()
+    )
+    expected: dict[str, bool | str] = {"preparation_thread": mode == "thread"}
+    if mode == "groups":
+        expected["inference_pool_gid"] = "w1-a"
+    assert settings["parameters"] == expected
+    assert json.loads(
+        (preparation_fixture / "models" / "w1-a" / "model-settings.json").read_text()
+    ) == {"parameters": {}}
 
 
 def scenario(name="A", version="1", **kwargs):

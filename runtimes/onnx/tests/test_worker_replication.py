@@ -7,7 +7,6 @@ import os
 import threading
 from collections.abc import Iterator
 from multiprocessing.connection import Connection, wait
-from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -22,31 +21,9 @@ from mlserver.parallel.registry import InferencePoolRegistry
 from mlserver.settings import ModelParameters
 from mlserver.types import InferenceRequest
 from mlserver_onnx import OnnxModel
+from tests_support.workers import kill_between_response_writes
 
 from .test_execution_profile import _record_first_prediction
-
-
-async def _kill_between_response_writes(worker: BaseProcess, responses: Queue) -> None:
-    # A received reply does not prove that its sender's feeder has released
-    # the shared queue lock. This test checks session replication, so kill at
-    # a write boundary instead of poisoning the queue needed for replay.
-    writer_lock = getattr(responses, "_wlock")
-    acquired = False
-    try:
-        if writer_lock is not None:
-            async with asyncio.timeout(10):
-                while not acquired:
-                    acquired = writer_lock.acquire(False)
-                    if not acquired:
-                        await asyncio.sleep(0.01)
-        worker.kill()
-        # Keep the lock until exit is confirmed, with no cancellation point
-        # between kill and release. The bounded sentinel wait does not reap
-        # the child: the registry must receive its exit status via SIGCHLD.
-        assert wait([worker.sentinel], timeout=10), "Killed worker did not exit"
-    finally:
-        if acquired:
-            writer_lock.release()
 
 
 def _send_while_holding_writer(
@@ -120,7 +97,7 @@ async def test_worker_kill_waits_for_response_writer(
         assert await asyncio.to_thread(responses.get, True, 5) == "reply"
         monkeypatch.setattr(responses, "_wlock", ObservedLock())
         monkeypatch.setattr(worker, "kill", checked_kill)
-        killer = asyncio.create_task(_kill_between_response_writes(worker, responses))
+        killer = asyncio.create_task(kill_between_response_writes(worker, responses))
         observed = asyncio.create_task(entered.wait())
         done, _ = await asyncio.wait(
             (killer, observed), timeout=5, return_when=asyncio.FIRST_COMPLETED
@@ -333,7 +310,7 @@ async def test_model_sessions_follow_pool_worker_count(
             key = "w6-a" if grouped else None
             pool = pools[key]
             killed = next(iter(before[key]))
-            await _kill_between_response_writes(pool._workers[killed], pool._responses)
+            await kill_between_response_writes(pool._workers[killed], pool._responses)
             while True:
                 after = inventory()
                 ready = set(pool._dispatcher._ready_workers)

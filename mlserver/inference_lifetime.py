@@ -227,7 +227,27 @@ class InferenceAdmission:
         self._uses: ModelInstanceMap[set[asyncio.Future[None]]] = ModelInstanceMap()
         self._draining: set[int] = set()
         self.closed = False
+        self._load_generation = object()
         self.capacity: InferenceCapacity | None = None
+
+    def close_loading(self) -> None:
+        """Reject new preparations and invalidate guards from this activation."""
+        self.closed = True
+        self._load_generation = object()
+
+    def load_guard(self, name: str, version: str | None = None) -> Callable[[], None]:
+        """Bind preparation/publication to the activation that accepted it."""
+        generation = self._load_generation
+
+        def check() -> None:
+            if self.closed or generation is not self._load_generation:
+                error = ModelDraining(name, version)
+                # Shutdown is an interrupted operation, not a bad artifact.
+                setattr(error, "_interrupted", True)
+                raise error
+
+        check()
+        return check
 
     def is_draining(self, model: "MLModel") -> bool:
         return (
@@ -314,7 +334,7 @@ class InferenceAdmission:
             self._draining.difference_update(owned)
 
     async def shutdown(self) -> None:
-        self.closed = True
+        self.close_loading()
         await self.wait_for_cleanup()
 
     async def wait_for_cleanup(self) -> None:

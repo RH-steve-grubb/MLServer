@@ -2,7 +2,7 @@ import importlib
 import os
 import asyncio
 import socket
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Generator
 from typing import Any
 import pytest
 import numpy as np
@@ -198,11 +198,14 @@ def model_settings(model_uri: str) -> ModelSettings:
 
 
 @pytest.fixture
-async def model(model_settings: ModelSettings) -> OnnxModel:
+async def model(model_settings: ModelSettings) -> AsyncIterator[OnnxModel]:
     """Loaded simple ONNX model instance."""
     model = OnnxModel(model_settings)
-    model.ready = await model.load()
-    return model
+    try:
+        model.ready = await model.load()
+        yield model
+    finally:
+        await model.unload()
 
 
 @pytest.fixture

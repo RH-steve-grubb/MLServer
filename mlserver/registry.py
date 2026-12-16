@@ -8,7 +8,8 @@ from itertools import chain
 from functools import cmp_to_key, partial
 from prometheus_client import Counter
 
-from .context import model_context
+from .context import model_context, model_load_context
+from .preparation import check_preparation_cleanup
 from .model import MLModel
 from .inference_lifetime import InferenceAdmission, ModelInstanceMap
 from .utils import defer_cancellation, with_operation_lock, create_task_independent
@@ -347,6 +348,7 @@ class SingleModelRegistry:
         *,
         on_settlement: _LoadObserver | None = None,
         on_settlement_registered: _LoadSettlementRegistered | None = None,
+        _check_load: Callable[[], None] | None = None,
     ) -> MLModel:
         """
         Load or reload a model version.
@@ -362,17 +364,23 @@ class SingleModelRegistry:
             When True, unloading the previous model is skipped — the main process
             dispatches unload to all workers separately.
         """
+        check_load = _check_load or self._admission.load_guard(
+            model_settings.name, model_settings.version
+        )
+        check_load()
         await self._drain_cleanup()
+        check_load()
         cleanup: list[asyncio.Task] = []
         with self._admission.changing() as drain:
             version = _get_version(model_settings)
             previous_loaded_model = self._find_exact_version(version)
             await drain((previous_loaded_model,))
+            check_load()
             attempt = None
             if previous_loaded_model is None and not parallel:
                 attempt = self._begin_initial_load(version or "")
 
-            with model_context(model_settings):
+            with model_context(model_settings), model_load_context(check_load):
                 try:
                     # Hooks may amend settings. Preserve the existing instance's
                     # configuration and attribute failures to the requested version.
@@ -396,6 +404,7 @@ class SingleModelRegistry:
                         on_settlement,
                         on_settlement_registered,
                         drain=drain,
+                        check_load=check_load,
                     )
                 except (Exception, BaseExceptionGroup) as error:
                     # Worker deadlines are represented by WorkerError without a
@@ -559,6 +568,7 @@ class SingleModelRegistry:
         on_settlement_registered: _LoadSettlementRegistered | None = None,
         *,
         drain: Callable[[Iterable[MLModel | None]], Awaitable[None]],
+        check_load: Callable[[], None],
     ):
         model_msg = f"model '{model.name}'"
         version = _get_version(model.settings) or ""
@@ -574,6 +584,7 @@ class SingleModelRegistry:
         try:
             target = self._find_exact_version(model.version)
             await drain((target,))
+            check_load()
             reload = reload or (target is not None and target is not model)
             if reload:
                 # For reload scenarios, the model should only be registered
@@ -586,6 +597,7 @@ class SingleModelRegistry:
 
             try:
                 for callback in self._on_model_load:
+                    check_load()
                     hook = _ModelLoadHook(asyncio.current_task(), load_owner=load_owner)
                     token = _model_load_hook.set(hook)
                     try:
@@ -603,6 +615,7 @@ class SingleModelRegistry:
                         target = self._find_exact_version(model.version)
                         if target is not model:
                             await drain((target,))
+                        check_load()
                     except (
                         Exception,
                         asyncio.CancelledError,
@@ -640,7 +653,14 @@ class SingleModelRegistry:
             # Do not cancel runtime preparation: it may own native work or a
             # thread which asyncio cancellation cannot stop. An abandoned load
             # is cleaned only after this exact preparation has settled.
-            preparation = asyncio.create_task(model.load())
+            async def prepare() -> bool:
+                # The coroutine may first run after shutdown invalidated the
+                # operation which scheduled it. Do not start native work then.
+                check_load()
+                return await model.load()
+
+            check_load()
+            preparation = asyncio.create_task(prepare())
             if not await asyncio.shield(preparation):
                 raise ModelLoadError(f"Model load returned False for {model_msg}.")
             # Runtime preparation can also change the version selected at
@@ -648,6 +668,7 @@ class SingleModelRegistry:
             target = self._find_exact_version(model.version)
             if target is not None and target is not model:
                 await drain((target, model))
+            check_load()
             for hooked in hook_models:
                 hooked._load_complete()
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as load_error:
@@ -1092,6 +1113,15 @@ class MultiModelRegistry:
         self._model_initialiser = model_initialiser
         self._model_operation_timeout = model_operation_timeout
         self._admission = InferenceAdmission()
+        self._load_tasks: set[asyncio.Task] = set()
+
+    def stop_loading(self) -> None:
+        """Close load admission while retaining native work for cleanup."""
+        self._admission.close_loading()
+        current = asyncio.current_task()
+        for task in tuple(self._load_tasks):
+            if task is not current and not task.done():
+                task.cancel()
 
     def _get_operation_lock(self, name: str) -> asyncio.Lock:
         return self._operation_locks.setdefault(name, asyncio.Lock())
@@ -1119,6 +1149,9 @@ class MultiModelRegistry:
         :param model_settings: Settings for the model version to load.
         :param parallel: Whether this load is being performed on a parallel worker.
         """
+        check_load = self._admission.load_guard(
+            model_settings.name, model_settings.version
+        )
         # Lazily create single model registry if it does not exist already
         if model_settings.name not in self._models:
             self._models[model_settings.name] = SingleModelRegistry(
@@ -1130,12 +1163,17 @@ class MultiModelRegistry:
                 load_failures=self._load_failures,
                 admission=self._admission,
             )
+        owner = asyncio.current_task()
+        assert owner is not None
+        outermost_load = owner not in self._load_tasks
+        self._load_tasks.add(owner)
         try:
             return await self._models[model_settings.name].load(
                 model_settings,
                 parallel,
                 on_settlement=_on_settlement,
                 on_settlement_registered=_on_settlement_registered,
+                _check_load=check_load,
             )
         except (Exception, asyncio.CancelledError, BaseExceptionGroup) as error:
             # Clean up the single model registry on load failure if empty
@@ -1149,6 +1187,9 @@ class MultiModelRegistry:
                 # deadline translates it into TimeoutError outside this method.
                 _on_cancel()
             raise
+        finally:
+            if outermost_load:
+                self._load_tasks.discard(owner)
 
     @with_operation_lock(lambda self, name: self._get_operation_lock(name))
     @defer_cancellation(lambda self, *args, **kwargs: self._model_operation_timeout)
@@ -1252,6 +1293,52 @@ class MultiModelRegistry:
         )
 
         return list(chain.from_iterable(models_list))
+
+    async def wait_for_load_cleanup(self) -> None:
+        """Join retained load cleanup after lifecycle callers have stopped.
+
+        Cancellation bounds the joiner, not native preparation. Exact candidate
+        owners remain in their registries for settlement or explicit retry.
+        Failed preparation disposal stays process-owned and is reported here;
+        it requires process restart rather than a cleanup retry.
+        Cancelled children and nonfatal cancellation groups are unload failures;
+        cancellation of this waiter still propagates without cancelling owners.
+        Ordinary exception groups and fatal leaves retain their original errors.
+        """
+        current = asyncio.current_task()
+        # Management callers can still be leaving a hook when transports stop.
+        # Let those owners transfer their candidates into the cleanup ledger
+        # before taking its snapshot. Cancellation never cancels those owners.
+        await asyncio.gather(
+            *(
+                asyncio.shield(task)
+                for task in tuple(self._load_tasks)
+                if task is not current
+            ),
+            return_exceptions=True,
+        )
+        tasks = [
+            asyncio.shield(task)
+            for registry in self._models.values()
+            for task in registry._cleanup_tasks.values()
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        check_preparation_cleanup()
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise ModelUnloadError(
+                    "Model load cleanup was cancelled; ownership retained"
+                ) from result
+            if (
+                isinstance(result, BaseExceptionGroup)
+                and not isinstance(result, Exception)
+                and not _contains_fatal_group_member(result)
+            ):
+                raise ModelUnloadError(
+                    "Model load cleanup failed; ownership retained"
+                ) from result
+            if isinstance(result, BaseException):
+                raise result
 
     def _get_model_registry(
         self, name: str, version: str | None = None

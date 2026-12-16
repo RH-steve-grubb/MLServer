@@ -77,10 +77,11 @@ inside an async iterator
 still needs `finish_inference` when it can outlive coroutine cancellation.
 
 After the shutdown inference drain window expires, MLServer stops response
-production and the workers, then joins retained inference and iterator cleanup
-for up to `shutdown_cleanup_timeout` seconds (default 60). The CLI keeps its
-event loop alive during this phase. Resource shutdown errors or expiry of this
-window fail shutdown. This setting bounds the server's cleanup wait, not CLI or
+production and the workers, then joins retained preparation cleanup followed by
+inference and iterator cleanup. Each wait gets up to `shutdown_cleanup_timeout`
+seconds (default 60); this is not a combined shutdown deadline. The CLI keeps its
+event loop alive during these waits. Resource shutdown errors or expiry of either
+wait fail shutdown. This setting bounds the server's cleanup wait, not CLI or
 process termination. On exit, `asyncio.run()` still cancels and joins pending
-tasks; a finalizer that defers cancellation can keep the CLI alive beyond the
-timeout.
+tasks; native preparation or a finalizer that defers cancellation can keep the
+CLI alive beyond the timeout.

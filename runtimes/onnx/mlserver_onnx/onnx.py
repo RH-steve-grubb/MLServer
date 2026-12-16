@@ -5,6 +5,8 @@ https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__DRIV
 """
 
 import logging
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import onnx
@@ -20,12 +22,14 @@ from mlserver.types import (
     InferenceResponse,
     ResponseOutput,
     RequestOutput,
+    MetadataTensor,
 )
 from mlserver.settings import ModelSettings
 from mlserver.utils import get_model_uri
 from .cuda import CudaGraphSession
 from .cuda_sync import configure_blocking_sync, read_device_flags
 from .settings import OnnxSettings, get_onnx_settings
+from mlserver.preparation import prepare_model
 from .utils import (
     PREDICT_OUTPUT,
     VALID_OUTPUTS,
@@ -40,6 +44,23 @@ from .utils import (
     _get_provider_options,
     _get_providers,
 )
+
+
+@dataclass
+class _PreparedModel:
+    session: Any
+    run_options: Any
+    wait_policy: dict[str, Any] | None
+    input_names: list[str]
+    output_names: list[str]
+    metadata: dict[str, list[MetadataTensor]]
+
+    def discard(self) -> None:
+        """Drop native ownership even if a completed Future retains this result."""
+        self.session = None
+        self.run_options = None
+        self.wait_policy = None
+        self.metadata.clear()
 
 
 class OnnxModel(MLModel):
@@ -87,6 +108,24 @@ class OnnxModel(MLModel):
         model_uri = await get_model_uri(
             self._settings, wellknown_filenames=WELLKNOWN_MODEL_FILENAMES
         )
+        result = await prepare_model(
+            partial(self._prepare, model_uri),
+            self.settings,
+            _PreparedModel.discard,
+        )
+        # No await between receiving a complete result and assigning candidate
+        # fields. Registry/W0 owns publication and discards abandoned candidates.
+        self._model = result.session
+        self._run_options = result.run_options
+        self._cuda_wait_policy = result.wait_policy
+        self._input_names = result.input_names
+        self._output_names = result.output_names
+        self.inputs = result.metadata["inputs"]
+        self.outputs = result.metadata["outputs"]
+        return True
+
+    def _prepare(self, model_uri: str) -> _PreparedModel:
+        assert self._onnx_settings is not None
 
         logger.debug(
             "ONNX settings for model '%s': source=%s, uri=%s, extra=%s, resolved=%s",
@@ -164,7 +203,7 @@ class OnnxModel(MLModel):
             run_options,
         )
 
-        self._cuda_wait_policy = None
+        wait_policy = None
         try:
             model = onnx.load(model_uri, load_external_data=True)
             model_bytes = model.SerializeToString()
@@ -204,7 +243,7 @@ class OnnxModel(MLModel):
                     )
                 if str(active_cuda.get("device_id")) != str(cuda_device_id):
                     raise ModelLoadError("CUDA session uses a different device")
-                self._cuda_wait_policy = {
+                wait_policy = {
                     **wait,
                     "after_session_flags": read_device_flags(
                         wait["library"], cuda_device_id
@@ -213,7 +252,7 @@ class OnnxModel(MLModel):
                 logger.debug(
                     "CUDA wait policy for model '%s': %s",
                     self.name,
-                    self._cuda_wait_policy,
+                    wait_policy,
                 )
             # A provider-only graph request can still resolve to a CPU session.
             replay = require_graph or (
@@ -223,11 +262,15 @@ class OnnxModel(MLModel):
                 raise ModelLoadError(
                     "cuda_graph does not support configured RunOptions"
                 )
-            self._model = (
+            prepared_session = (
                 CudaGraphSession(session, cuda_device_id) if replay else session
             )
-            self._run_options = None if replay else run_options
         except Exception as exc:
+            # Tracebacks may be retained by lifecycle diagnostics. Do not keep
+            # a partial session alive through these local variables.
+            session = None
+            model = None
+            model_bytes = None
             raise ModelLoadError(
                 f"Failed to load ONNX model from '{model_uri}': {exc}"
             ) from exc
@@ -247,18 +290,28 @@ class OnnxModel(MLModel):
                 missing,
             )
 
-        inputs = self._model.get_inputs()
-        if not inputs:
-            raise ModelLoadError("ONNX model has no inputs")
+        try:
+            inputs = prepared_session.get_inputs()
+            if not inputs:
+                raise ModelLoadError("ONNX model has no inputs")
 
-        self._input_names = [input_info.name for input_info in inputs]
-        self._output_names = [output.name for output in self._model.get_outputs()]
+            input_names = [input_info.name for input_info in inputs]
+            output_names = [output.name for output in prepared_session.get_outputs()]
 
-        metadata = _extract_metadata(model_uri)
-        self.inputs = metadata["inputs"]
-        self.outputs = metadata["outputs"]
-
-        return True
+            metadata = _extract_metadata(model_uri)
+            return _PreparedModel(
+                prepared_session,
+                None if replay else run_options,
+                wait_policy,
+                input_names,
+                output_names,
+                metadata,
+            )
+        finally:
+            prepared_session = None
+            session = None
+            model = None
+            model_bytes = None
 
     def _check_request(self, payload: InferenceRequest) -> InferenceRequest:
         """

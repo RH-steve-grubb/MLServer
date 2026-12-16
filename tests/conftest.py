@@ -5,10 +5,12 @@ import asyncio
 import glob
 import json
 import sys
+import multiprocessing
 
 from collections.abc import AsyncGenerator, Generator
 from filelock import FileLock
 from typing import Any
+from pathlib import Path
 from starlette_exporter import PrometheusMiddleware
 from prometheus_client.registry import REGISTRY, CollectorRegistry
 from unittest.mock import Mock
@@ -27,11 +29,18 @@ from mlserver.env import Environment
 from mlserver.metrics.registry import MetricsRegistry, REGISTRY as METRICS_REGISTRY
 from mlserver import types, Settings, ModelSettings, MLServer
 from mlserver.settings import ModelParameters
+from mlserver.types import InferenceRequest, RequestInput, RequestOutput
 from mlserver.model import MLModel
 
 from .metrics.utils import unregister_metrics
 from .fixtures import TextModel, TextStreamModel, ErrorModel, SimpleModel
-from .utils import RESTClient, get_available_ports, _pack, _get_tarball_name
+from .utils import (
+    RESTClient,
+    get_available_ports,
+    _pack,
+    _get_tarball_name,
+    make_native_settings,
+)
 
 MIN_PYTHON_VERSION = (3, 11)
 MAX_PYTHON_VERSION = (3, 12)
@@ -173,6 +182,28 @@ def uvloop_policy():
     # Replacing the policy from a function-scoped event_loop fixture prevents
     # pytest-asyncio from closing its replacement loop between tests.
     install_uvloop_event_loop()
+
+
+@pytest.fixture(params=["sklearn", "xgboost", "lightgbm", "onnx"])
+def native_settings(request: pytest.FixtureRequest, tmp_path: Path) -> ModelSettings:
+    return make_native_settings(request.param, tmp_path / request.param)
+
+
+@pytest.fixture
+def native_request() -> InferenceRequest:
+    return InferenceRequest(
+        inputs=[RequestInput(name="x", shape=[1, 1], datatype="FP64", data=[0.0])],
+        outputs=[RequestOutput(name="predict")],
+    )
+
+
+@pytest.fixture
+def restore_start_method() -> Generator[None, None, None]:
+    previous = multiprocessing.get_start_method(allow_none=True)
+    try:
+        yield
+    finally:
+        multiprocessing.set_start_method(previous, force=True)
 
 
 @pytest.fixture

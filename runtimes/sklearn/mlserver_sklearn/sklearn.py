@@ -1,4 +1,6 @@
 import logging
+from functools import partial
+from typing import Any
 
 import joblib
 
@@ -8,6 +10,7 @@ from mlserver.codecs import NumpyCodec, NumpyRequestCodec, PandasCodec
 from mlserver.errors import InferenceError
 from mlserver.logging import logger
 from mlserver.model import MLModel
+from mlserver.preparation import PreparedModel, prepare_model
 from mlserver.types import (
     InferenceRequest,
     InferenceResponse,
@@ -48,8 +51,20 @@ class SKLearnModel(MLModel):
         model_uri = await get_model_uri(
             self._settings, wellknown_filenames=WELLKNOWN_MODEL_FILENAMES
         )
-        self._model = joblib.load(model_uri)
+        prepared = await prepare_model(
+            partial(self._prepare, model_uri), self.settings, PreparedModel.discard
+        )
+        self._model = prepared.take()
+        return True
 
+    def _prepare(self, model_uri: str) -> PreparedModel[Any]:
+        return PreparedModel(joblib.load(model_uri))
+
+    async def unload(self) -> bool:
+        """Release this instance's native estimator after accepted work drains."""
+        if hasattr(self, "_model"):
+            del self._model
+        self.ready = False
         return True
 
     async def predict(self, payload: InferenceRequest) -> InferenceResponse:

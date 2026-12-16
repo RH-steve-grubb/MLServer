@@ -7,11 +7,12 @@ from httpx import ASGITransport, AsyncClient, RemoteProtocolError
 from starlette.responses import StreamingResponse
 
 from mlserver.handlers.custom import custom_handler
+from mlserver.errors import ModelDraining
 from mlserver.inference_lifetime import inference_cleanup
 from mlserver.rest.server import _custom_request
 from mlserver.server import MLServer
 from .fixtures import SumModel
-from .test_inference_drain import wait_for_startup
+from .utils import wait_for_startup
 from .utils import wait_for_event_or_task
 
 
@@ -127,6 +128,15 @@ async def test_custom_async_stream_keeps_cleanup_owned(
                 if replace
                 else registry.unload(model.name)
             )
+            if mode == "shutdown" and replace:
+                # Closing rejects new preparation, but must still retain the
+                # admitted stream and allow its eventual unload to drain it.
+                with pytest.raises(ModelDraining):
+                    await asyncio.wait_for(mutation, 5)
+                assert await registry.get_model(model.name) is model
+                assert not cleaned.is_set() and not aborted.is_set()
+                assert registry._admission.has_pending
+                mutation = asyncio.create_task(registry.unload(model.name))
             async with asyncio.timeout(5):
                 while not registry._admission.is_draining(model):
                     if mutation.done():

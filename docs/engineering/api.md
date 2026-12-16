@@ -403,18 +403,22 @@ resume when the old instance is safe to serve. A failed change during drain
 does not take effect later. MLServer does not replay accepted inference on
 a replacement instance.
 
-On server shutdown, admissions close for all models. Accepted requests share
+On server shutdown, inference and model-load admissions close for all models.
+New loads and replacements receive HTTP 503 or gRPC `UNAVAILABLE`, including
+while inference drains. Unload and retained cleanup remain available.
+Accepted requests share
 one drain window set by `shutdown_drain_timeout` (default 60 seconds),
 independently of `model_operation_timeout`. At expiry the server ends response
 waits for admitted REST inference and proceeds with transport and worker
-shutdown. After transports and workers stop, retained inference and iterator
-cleanup receive a separate `shutdown_cleanup_timeout` window (default 60
-seconds). `start()` keeps the CLI event loop alive for this phase. Resource
-shutdown errors or expiry of this window fail shutdown; they are not reported
+shutdown. After transports and workers stop, retained preparation cleanup and
+inference/iterator cleanup have separate waits, each bounded by
+`shutdown_cleanup_timeout` (default 60 seconds). This is not a combined shutdown
+deadline. `start()` keeps the CLI event loop alive for these waits. Resource
+shutdown errors or expiry of either wait fail shutdown; they are not reported
 as successful completion. This timeout bounds the server's cleanup wait, not
 CLI or process termination. `asyncio.run()` still cancels and joins pending tasks
-on exit; finalizers that defer cancellation can keep the CLI alive beyond the
-timeout.
+on exit; native preparation and finalizers that defer cancellation can keep the
+CLI alive beyond the timeout.
 An unfinished startup model load does not extend the inference drain
 window. Requests still uploading their bodies and other REST requests
 follow the transport's usual graceful shutdown policy. When a streaming client
@@ -583,7 +587,7 @@ class MyModel(MLModel):
 | `inference_max_input_bytes` | int | null | Per-request or per-call input size limit and reservation in bytes. Set both input byte settings together. |
 | `model_operation_timeout` | float | `60` | Deadline for an accepted model lifecycle operation, including its inference drain (seconds) |
 | `shutdown_drain_timeout` | float | `60` | Time for accepted inference across all models to drain before transport and worker shutdown (seconds) |
-| `shutdown_cleanup_timeout` | float | `60` | Server wait for retained inference and iterator cleanup after transports and workers stop; expiry fails shutdown, but does not bound process exit (seconds) |
+| `shutdown_cleanup_timeout` | float | `60` | Seconds for each separate wait for retained preparation cleanup and inference/iterator cleanup after transports and workers stop. Expiry fails shutdown; this is not a combined shutdown or process-exit deadline. |
 | `model_repository_root` | string | `.` | Path to model repository |
 | `load_models_at_startup` | bool | `true` | Auto-load models on start |
 | `strict_readiness` | bool | `true` | If true, all models in the registry must be ready. If false, model readiness is ignored after startup; an empty registry follows `empty_registry_readiness` |
@@ -616,6 +620,7 @@ class MyModel(MLModel):
 | `implementation` | string | Yes | Runtime class import path |
 | `parameters.version` | string | No | Model version |
 | `parameters.uri` | string | No | Path to model artifact |
+| `parameters.preparation_thread` | bool | No | Opt into bounded threaded preparation in supporting runtimes; defaults to `false`. See [model preparation](model-preparation.md) for runtime support, capacity and lifecycle behavior. |
 | `parameters.content_type` | string | No | Default codec for this model |
 | `max_batch_size` | int | No | Adaptive batching max batch size |
 | `max_batch_time` | float | No | Adaptive batching max wait time (seconds) |

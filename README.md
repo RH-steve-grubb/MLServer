@@ -263,6 +263,7 @@ To see MLServer in action, check out the [full list of examples](./docs/examples
 |----------|-------------|
 | [Architecture](./docs/engineering/architecture.md) | System design with 8 Mermaid diagrams |
 | [Model Lifecycle](./docs/engineering/model-lifecycle.md) | Ownership, publication, recovery, and shutdown flows |
+| [Model Preparation](./docs/engineering/model-preparation.md) | Bounded preparation, runtime support, configuration, and cleanup |
 | [API Reference](./docs/engineering/api.md) | REST and gRPC endpoint reference |
 | [ADRs](./docs/engineering/adr/) | Architecture Decision Records |
 | [Deployment](./docs/engineering/deployment.md) | Container images, Kubernetes, health checks |

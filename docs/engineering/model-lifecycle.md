@@ -5,6 +5,9 @@ workers. It is the reference for lifecycle changes and for future instrumentatio
 The state names below describe the implementation; they are not new public API
 values. Committed state is held in memory, not a durable transaction log.
 
+For the optional bounded preparation helper, its runtime integrations and its
+interaction with these ownership rules, see [model preparation](model-preparation.md).
+
 ## Owners and identities
 
 | Component | Responsibility |
@@ -167,13 +170,14 @@ startup loads. Accepted inference shares one `shutdown_drain_timeout` window,
 defaulting to 60 seconds. At expiry, admitted REST response waiters are cancelled
 and transport shutdown proceeds while unfinished execution remains owned.
 The server stops gRPC and REST, joins accepted startup loads, closes inference
-pools, then stops metrics. It then joins retained inference and iterator cleanup
-within the separate `shutdown_cleanup_timeout` window (default 60 seconds).
-Resource shutdown errors or expiry of this window fail shutdown instead of
-reporting success. The cleanup timeout bounds the server's wait, not CLI or
-process termination. On exit, `asyncio.run()` still cancels and joins pending
-tasks; finalizers that defer cancellation can keep the CLI alive beyond the
-timeout.
+pools, then stops metrics. It joins retained preparation cleanup, followed by
+retained inference and iterator cleanup. Each join has its own
+`shutdown_cleanup_timeout` window (default 60 seconds); this is not a combined
+shutdown deadline. Resource shutdown errors or expiry of either cleanup window
+fail shutdown instead of reporting success. The cleanup timeout bounds the
+server's wait, not CLI or process termination. On exit, `asyncio.run()` still
+cancels and joins pending tasks; native preparation and finalizers that defer
+cancellation can keep the CLI alive beyond the timeout.
 Startup loads that defer cancellation remain owned
 until they settle. The active `start()` call also joins the shutdown invocation
 before returning, so the CLI event loop cannot cancel pool close after the
@@ -522,8 +526,10 @@ draining uses `shutdown_drain_timeout`. Worker shutdown uses
 `parallel_workers_timeout` for graceful stop, then kill and bounded join. A worker
 reference is retained if exit cannot be confirmed. These are cooperative Python
 deadlines, not hard interruption of blocking native code or extension hooks.
-After transport and worker shutdown, `shutdown_cleanup_timeout` bounds the join
-of remaining inference owners, including declared iterator finalization.
+After transport and worker shutdown, retained model preparation and remaining
+inference owners (including declared iterator finalization) have separate joins,
+each bounded by `shutdown_cleanup_timeout`. This setting is not a combined
+shutdown deadline.
 Normal server shutdown and startup-error cleanup await registry close. The
 signal-driven CLI path retains shutdown ownership through startup settlement
 and final pool cleanup, even when the transport tasks have already finished.

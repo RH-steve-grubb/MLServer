@@ -1,9 +1,16 @@
 import asyncio
 import aiohttp
 import socket
+import pytest
+from grpc import aio
+from httpx import AsyncClient, TransportError
+
 import yaml  # type: ignore[import-untyped]
 
 import os
+
+from pathlib import Path
+from mlserver.settings import ModelSettings, ModelParameters
 
 from itertools import filterfalse
 from string import Template
@@ -16,11 +23,60 @@ from aiohttp.client_exceptions import (
 )
 from aiohttp_retry import RetryClient, ExponentialRetry
 
+from mlserver.server import MLServer
 from mlserver.logging import logger
 from mlserver.utils import generate_uuid
 from mlserver.types import RepositoryIndexResponse, InferenceRequest, InferenceResponse
 
 TEST_TRUSTED_RUNTIMES_ARTIFACT_ENV = "MLSERVER_TEST_TRUSTED_RUNTIMES_ARTIFACT_PATH"
+
+
+async def wait_for_startup(
+    server: MLServer,
+    startup: asyncio.Task[None],
+    *,
+    wait_for_grpc: bool = False,
+    timeout: float = 15,
+) -> None:
+    """Require model startup and live transports without retrying tested requests."""
+
+    async def ready() -> None:
+        while not server._data_plane.is_startup_complete:
+            await asyncio.sleep(0.01)
+        settings = server._settings
+        async with AsyncClient(
+            base_url=f"http://{settings.host}:{settings.http_port}",
+            timeout=0.5,
+            trust_env=False,
+        ) as client:
+            while True:
+                try:
+                    response = await client.get("/v2/health/live")
+                except TransportError:
+                    pass
+                else:
+                    if response.status_code == 200:
+                        break
+                await asyncio.sleep(0.01)
+        if wait_for_grpc:
+            async with aio.insecure_channel(
+                f"{settings.host}:{settings.grpc_port}"
+            ) as channel:
+                await channel.channel_ready()
+
+    readiness = asyncio.create_task(ready())
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.wait(
+                (startup, readiness), return_when=asyncio.FIRST_COMPLETED
+            )
+            if startup.done():
+                await startup
+                pytest.fail("Server exited during startup")
+            await readiness
+    finally:
+        readiness.cancel()
+        await asyncio.gather(readiness, return_exceptions=True)
 
 
 async def wait_for_event_or_task(
@@ -283,3 +339,84 @@ class RESTClient:
 
         raw_payload = await response.text()
         return InferenceResponse.parse_raw(raw_payload)
+
+
+def make_native_settings(kind: str, folder: Path, offset: int = 2) -> ModelSettings:
+    """Use built-in runtimes and tiny, distinguishable persisted native models."""
+    if kind not in {"sklearn", "xgboost", "lightgbm", "onnx"}:
+        raise ValueError(f"Unsupported preparation-test runtime: {kind}")
+
+    import numpy as np
+
+    folder.mkdir(parents=True, exist_ok=True)
+    extra = {}
+    if kind == "sklearn":
+        joblib = pytest.importorskip("joblib")
+        pytest.importorskip("mlserver_sklearn")
+        from sklearn.dummy import DummyRegressor
+
+        estimator = DummyRegressor(strategy="constant", constant=offset).fit(
+            [[0.0], [1.0]], [offset, offset]
+        )
+        artifact = folder / "model.joblib"
+        joblib.dump(estimator, artifact)
+        implementation = "mlserver_sklearn.SKLearnModel"
+    elif kind == "xgboost":
+        xgb = pytest.importorskip("xgboost")
+        pytest.importorskip("mlserver_xgboost")
+        estimator = xgb.XGBRegressor(
+            n_estimators=2,
+            max_depth=1,
+            n_jobs=1,
+            base_score=offset,
+            learning_rate=0,
+            objective="reg:squarederror",
+        ).fit(np.array([[0.0], [1.0]]), np.array([offset, offset]))
+        artifact = folder / "model.json"
+        estimator.save_model(artifact)
+        implementation = "mlserver_xgboost.XGBoostModel"
+    elif kind == "lightgbm":
+        lgb = pytest.importorskip("lightgbm")
+        pytest.importorskip("mlserver_lightgbm")
+        estimator = lgb.train(
+            {
+                "objective": "regression",
+                "verbosity": -1,
+                "num_threads": 1,
+                "min_data_in_leaf": 1,
+                "min_data_in_bin": 1,
+            },
+            lgb.Dataset(np.arange(4).reshape(-1, 1), label=[offset] * 4),
+            num_boost_round=2,
+        )
+        artifact = folder / "model.bst"
+        estimator.save_model(artifact)
+        implementation = "mlserver_lightgbm.LightGBMModel"
+    else:
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("mlserver_onnx")
+        from onnx import helper, TensorProto
+
+        graph = helper.make_graph(
+            [helper.make_node("Add", ["x", "offset"], ["predict"])],
+            "prepared",
+            [helper.make_tensor_value_info("x", TensorProto.DOUBLE, [1, 1])],
+            [helper.make_tensor_value_info("predict", TensorProto.DOUBLE, [1, 1])],
+            [helper.make_tensor("offset", TensorProto.DOUBLE, [1, 1], [offset])],
+        )
+        native = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        native.ir_version = 9
+        artifact = folder / "model.onnx"
+        onnx.save(native, artifact)
+        implementation = "mlserver_onnx.OnnxModel"
+        extra = {
+            "providers": ["CPUExecutionProvider"],
+            "session_options": {"intra_op_num_threads": 1, "inter_op_num_threads": 1},
+        }
+    return ModelSettings(
+        name="prepared-a",
+        implementation=implementation,
+        parameters=ModelParameters(
+            uri=str(artifact), version="1", preparation_thread=True, extra=extra
+        ),
+    )

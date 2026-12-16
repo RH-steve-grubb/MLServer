@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import multiprocessing
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,16 @@ from mlserver.parallel.pool import InferencePool
 from mlserver.registry import MultiModelRegistry
 from mlserver.types import InferenceRequest, InferenceResponse
 from mlserver_onnx import OnnxModel
+from tests_support.workers import kill_between_response_writes
+
+
+@pytest.fixture
+def restore_start_method() -> Iterator[None]:
+    previous = multiprocessing.get_start_method(allow_none=True)
+    try:
+        yield
+    finally:
+        multiprocessing.set_start_method(previous, force=True)
 
 
 async def _record_first_prediction(model: MLModel) -> MLModel:
@@ -46,6 +58,7 @@ async def _record_first_prediction(model: MLModel) -> MLModel:
     return model
 
 
+@pytest.mark.usefixtures("restore_start_method")
 @pytest.mark.parametrize(
     "provider",
     [
@@ -53,12 +66,14 @@ async def _record_first_prediction(model: MLModel) -> MLModel:
         pytest.param("CUDAExecutionProvider", marks=pytest.mark.cuda),
     ],
 )
+@pytest.mark.parametrize("preparation_thread", [False, True])
 async def test_worker_profile_after_restart(
     model_settings: ModelSettings,
     inference_request: InferenceRequest,
     tmp_path: Path,
     provider: str,
     cuda_device_id: int,
+    preparation_thread: bool,
 ) -> None:
     extra: dict[str, Any] = {
         "providers": [provider],
@@ -77,9 +92,16 @@ async def test_worker_profile_after_restart(
         extra["provider_options"] = {"device_id": cuda_device_id}
         extra["session_config_entries"] = {"session.disable_cpu_ep_fallback": "1"}
     assert model_settings.parameters is not None
+    model_settings.parameters.preparation_thread = preparation_thread
     model_settings.parameters.extra = extra
     pool = InferencePool(
-        Settings(parallel_workers=2), on_worker_load=[_record_first_prediction]
+        Settings(
+            parallel_workers=2,
+            metrics_endpoint=None,
+            environments_dir=str(tmp_path / "env"),
+            metrics_dir=str(tmp_path / "metrics"),
+        ),
+        on_worker_load=[_record_first_prediction],
     )
     expected = np.asarray(inference_request.inputs[0].data.root) + 1
     try:
@@ -112,7 +134,7 @@ async def test_worker_profile_after_restart(
 
         before = await asyncio.wait_for(check_workers(), 60)
         worker = next(iter(pool._workers.values()))
-        worker.kill()
+        await kill_between_response_writes(worker, pool._responses)
         await asyncio.to_thread(worker.join, 10)
         assert worker.pid is not None and worker.exitcode is not None
         await pool.on_worker_stop(worker.pid, worker.exitcode)

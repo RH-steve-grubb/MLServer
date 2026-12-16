@@ -34,7 +34,7 @@ from mlserver.settings import ModelSettings, Settings
 from mlserver.types import InferenceRequest, InferenceResponse
 
 from .fixtures import BLOCKED_PREDICTION_VALUE, ControlledSumModel
-from .test_inference_drain import wait_for_startup
+from .utils import wait_for_startup
 from .utils import wait_for_event_or_task
 
 

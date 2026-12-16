@@ -397,13 +397,15 @@ class Settings(BaseSettings):
     """Seconds to wait for accepted inference across all models at server shutdown."""
 
     shutdown_cleanup_timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
-    """Seconds for retained inference cleanup after transport and worker shutdown.
+    """Seconds for each retained cleanup wait after transport and worker shutdown.
 
+    Preparation cleanup and inference/iterator cleanup have separate waits,
+    each using this timeout; it is not a combined shutdown deadline.
     Expiry reports failed shutdown rather than successful resource completion.
     This deadline is independent of the inference drain and model operations.
     It bounds the server's cleanup wait, not CLI or process termination.
-    asyncio.run() still cancels and joins pending tasks; finalizers which defer
-    cancellation can keep the CLI alive beyond this timeout.
+    asyncio.run() still cancels and joins pending tasks. Native preparation and
+    finalizers which defer cancellation can keep the CLI alive beyond this timeout.
     """
 
     worker_start_timeout: float = Field(default=DEFAULT_WORKER_START_TIMEOUT, gt=0)
@@ -682,6 +684,9 @@ class ModelParameters(BaseSettings):
 
     version: str | None = None
     """Version of the model."""
+
+    preparation_thread: bool = False
+    """Use bounded threaded preparation in supporting runtimes; disabled by default."""
 
     @field_validator("version", mode="before")
     @classmethod

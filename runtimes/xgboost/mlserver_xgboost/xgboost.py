@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 
 import xgboost as xgb
 
@@ -7,6 +8,7 @@ from xgboost.sklearn import XGBModel
 from mlserver.errors import InferenceError
 from mlserver.logging import logger
 from mlserver.model import MLModel
+from mlserver.preparation import PreparedModel, prepare_model
 from mlserver.utils import get_model_uri
 from mlserver.codecs import NumpyRequestCodec, NumpyCodec
 from mlserver.types import (
@@ -68,8 +70,20 @@ class XGBoostModel(MLModel):
             self._settings, wellknown_filenames=WELLKNOWN_MODEL_FILENAMES
         )
 
-        self._model = _load_sklearn_interface(model_uri)
+        prepared = await prepare_model(
+            partial(self._prepare, model_uri), self.settings, PreparedModel.discard
+        )
+        self._model = prepared.take()
+        return True
 
+    def _prepare(self, model_uri: str) -> PreparedModel[XGBModel]:
+        return PreparedModel(_load_sklearn_interface(model_uri))
+
+    async def unload(self) -> bool:
+        """Release this instance's native booster after accepted work drains."""
+        if hasattr(self, "_model"):
+            del self._model
+        self.ready = False
         return True
 
     def _check_request(self, payload: InferenceRequest) -> InferenceRequest:

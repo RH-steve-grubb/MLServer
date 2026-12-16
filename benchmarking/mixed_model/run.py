@@ -289,7 +289,7 @@ async def run(
 ) -> None:
     clock = asyncio.get_running_loop().time
     run_id = uuid.uuid4().hex
-    calls = (
+    calls: RestCalls | GrpcCalls = (
         RestCalls(client, scenario.models)
         if isinstance(client, aiohttp.ClientSession)
         else GrpcCalls(client, scenario.models)

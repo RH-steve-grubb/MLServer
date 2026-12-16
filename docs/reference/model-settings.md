@@ -117,6 +117,12 @@ curl http://localhost:8080/v2/runtimes
 
 ## Extra Model Parameters
 
+`parameters.preparation_thread` enables bounded preparation in a dedicated thread
+for the four built-in runtimes. It defaults to `false`; the environment default
+is `MLSERVER_MODEL_PREPARATION_THREAD`. See
+[model preparation](../engineering/model-preparation.md) for capacity, startup,
+cancellation and shutdown behavior, and support requirements for custom runtimes.
+
 ```{eval-rst}
 
 .. autopydantic_settings:: mlserver.settings.ModelParameters

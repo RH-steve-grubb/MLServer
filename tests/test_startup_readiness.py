@@ -10,7 +10,7 @@ from httpx import AsyncClient
 from mlserver.grpc.converters import ModelInferRequestConverter
 from mlserver.grpc.dataplane_pb2_grpc import GRPCInferenceServiceStub
 from mlserver.server import MLServer
-from .test_inference_drain import wait_for_startup
+from .utils import wait_for_startup
 from .utils import wait_for_event_or_task
 
 

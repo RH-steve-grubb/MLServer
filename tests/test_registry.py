@@ -1303,6 +1303,66 @@ def test_model_initialiser_wraps_runtime_import_resolution_errors(exc_type):
         model_initialiser(_InvalidModelSettings())  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "load_interrupted", [False, True], ids=["load-owner", "cleanup-owner"]
+)
+async def test_load_cleanup_waiter_cancellation_preserves_cleanup_owner(
+    monkeypatch, sum_model_settings, load_interrupted
+):
+    candidate = SumModel(sum_model_settings)
+    entered, release = asyncio.Event(), asyncio.Event()
+    load_error = ValueError("load rejected")
+
+    async def reject(model):
+        if load_interrupted:
+            raise asyncio.CancelledError("load interrupted")
+        raise load_error
+
+    async def unload():
+        entered.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(candidate, "unload", unload)
+    registry = MultiModelRegistry(
+        model_initialiser=lambda _: candidate, on_model_load=[reject]
+    )
+    load = asyncio.create_task(registry.load(sum_model_settings))
+    waiter = None
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        single = registry._models[candidate.name]
+        cleanup = single._cleanup_tasks[candidate]
+        if load_interrupted:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(load, 5)
+            assert not registry._load_tasks
+        waiter = asyncio.create_task(registry.wait_for_load_cleanup())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 5)
+        assert not cleanup.done()
+        assert cleanup.cancelling() == 0
+        if not load_interrupted:
+            assert not load.done()
+        release.set()
+        if not load_interrupted:
+            with pytest.raises(ValueError) as failed:
+                await asyncio.wait_for(load, 5)
+            assert failed.value is load_error
+        await asyncio.wait_for(registry.wait_for_load_cleanup(), 5)
+        assert cleanup.done() and not cleanup.cancelled()
+        assert not single._cleanup_tasks
+    finally:
+        release.set()
+        await asyncio.gather(
+            load, *((waiter,) if waiter is not None else ()), return_exceptions=True
+        )
+        if candidate.name in registry._models:
+            await registry.unload(candidate.name)
+
+
 async def test_unload_hook_failure_removes_model_from_registry(
     sum_model_settings: ModelSettings,
 ):

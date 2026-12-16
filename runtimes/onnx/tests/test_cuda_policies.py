@@ -69,6 +69,7 @@ async def test_provider_graph_rejects_dynamic_input_before_publication(
     ],
 )
 @pytest.mark.parametrize("blocking", [False, True])
+@pytest.mark.parametrize("preparation_thread", [False, True])
 async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
     fixed_cuda_model_uri: str,
     graph_settings: dict[str, bool],
@@ -76,6 +77,7 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
     replay: bool,
     blocking: bool,
     cuda_device_id: int,
+    preparation_thread: bool,
 ) -> None:
     model = OnnxModel(
         ModelSettings(
@@ -83,6 +85,7 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
             implementation=OnnxModel,
             parameters=ModelParameters(
                 uri=fixed_cuda_model_uri,
+                preparation_thread=preparation_thread,
                 extra={
                     "providers": ["CUDAExecutionProvider"],
                     "provider_options": [
@@ -94,8 +97,8 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
             ),
         )
     )
-    assert await model.load()
     try:
+        assert await model.load()
         assert model._model.get_providers()[0] == "CUDAExecutionProvider"
         options = model._model.get_provider_options()["CUDAExecutionProvider"]
         assert int(options["device_id"]) == cuda_device_id

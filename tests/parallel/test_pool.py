@@ -2,6 +2,7 @@ import os
 import pytest
 import asyncio
 import numpy as np
+from collections.abc import AsyncIterator
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -83,6 +84,95 @@ def test_pools_keep_independent_settings():
     named._settings.extensions.append("two")
     assert default._settings.parallel_workers == settings.parallel_workers == 2
     assert default._settings.extensions == settings.extensions == ["one"]
+
+
+@pytest.fixture
+async def replay_pool(settings: Settings) -> AsyncIterator[InferencePool]:
+    # The replay test controls dispatch and needs no native workers or metrics.
+    settings.parallel_workers = 0
+    settings.metrics_endpoint = None
+    pool = InferencePool(settings)
+    try:
+        await pool.start()
+        yield pool
+    finally:
+        await pool.close()
+
+
+@pytest.mark.parametrize(
+    "transition", ["complete", "committed-failure", "staged-failure", "cancel", "close"]
+)
+@pytest.mark.usefixtures("restore_start_method")
+async def test_replay_respects_single_preparation_capacity(
+    replay_pool, sum_model, startup_worker, mocker, transition
+):
+    inference_pool = replay_pool
+    committed = [sum_model.settings.model_copy(deep=True) for _ in range(2)]
+    for index, model_settings in enumerate(committed):
+        model_settings.name = f"committed-{index}"
+        inference_pool._worker_registry.add(model_settings)
+    staged = sum_model.settings.model_copy(deep=True)
+    staged.name = "staged"
+    inference_pool._pending_reload[inference_pool._model_key(staged)] = SumModel(staged)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    active = 0
+
+    async def dispatch(worker, message):
+        nonlocal active
+        active += 1
+        try:
+            assert active == 1
+            name = message.model_settings.name
+            calls.append(name)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            if (transition == "committed-failure" and name == "committed-0") or (
+                transition == "staged-failure" and name == "staged"
+            ):
+                raise RuntimeError("native preparation failed")
+        finally:
+            active -= 1
+
+    mocker.patch.object(
+        inference_pool._dispatcher, "dispatch_update_to_worker", side_effect=dispatch
+    )
+    replay = asyncio.create_task(inference_pool._replay_worker(startup_worker))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.sleep(0)
+        assert calls == ["committed-0"]
+        if transition == "cancel":
+            replay.cancel()
+        elif transition == "close":
+            inference_pool._closing = True
+        release.set()
+        if transition == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await replay
+        elif transition.endswith("failure"):
+            with pytest.raises(RuntimeError, match="native preparation failed"):
+                await replay
+        else:
+            await replay
+        assert calls == (
+            ["committed-0"]
+            if transition in ("cancel", "close")
+            else (
+                ["committed-0", "committed-1"]
+                if transition == "committed-failure"
+                else ["committed-0", "committed-1", "staged"]
+            )
+        )
+    finally:
+        release.set()
+        try:
+            inference_pool._closing = False
+            await asyncio.gather(replay, return_exceptions=True)
+        finally:
+            inference_pool._worker_registry.clear()
+            inference_pool._pending_reload.clear()
 
 
 def test_workers_start(inference_pool: InferencePool, settings: Settings):

@@ -4,6 +4,7 @@ import os
 import asyncio
 import numpy as np
 import pandas as pd
+from collections.abc import AsyncIterator
 from sklearn.compose import ColumnTransformer
 
 from sklearn.dummy import DummyClassifier, DummyRegressor
@@ -61,11 +62,13 @@ def model_settings(model_uri: str) -> ModelSettings:
 
 
 @pytest.fixture
-async def model(model_settings: ModelSettings) -> SKLearnModel:
+async def model(model_settings: ModelSettings) -> AsyncIterator[SKLearnModel]:
     model = SKLearnModel(model_settings)
-    model.ready = await model.load()
-
-    return model
+    try:
+        model.ready = await model.load()
+        yield model
+    finally:
+        await model.unload()
 
 
 @pytest.fixture

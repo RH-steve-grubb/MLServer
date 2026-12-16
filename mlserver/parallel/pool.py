@@ -527,42 +527,32 @@ class InferencePool:
         if self._closing:
             return
 
-        # Phase 1: load all committed models from the worker registry
-        load_results = await asyncio.gather(
-            *[
-                self._dispatcher.dispatch_update_to_worker(
-                    worker,
-                    ModelUpdateMessage(
-                        update_type=ModelUpdateType.Load,
-                        model_settings=model_settings,  # type: ignore
-                    ),
-                )
-                for model_settings in self._worker_registry.models
-            ],
-            return_exceptions=True,
+        # Replay committed state before staged reloads. A preparation helper
+        # admits one job with no queue, so await each load before submitting
+        # another to this worker. Keep failures within their replay phase.
+        phases = (
+            list(self._worker_registry.models),
+            [model.settings for model in self._pending_reload.values()],
         )
-        load_failures = [r for r in load_results if isinstance(r, BaseException)]
-        if load_failures:
-            raise load_failures[0]
-
-        # Phase 2: load all in-progress reload models so the replacement
-        # mirrors the staged state of existing workers
-        reload_results = await asyncio.gather(
-            *[
-                self._dispatcher.dispatch_update_to_worker(
-                    worker,
-                    ModelUpdateMessage(
-                        update_type=ModelUpdateType.Load,
-                        model_settings=model.settings,  # type: ignore
-                    ),
-                )
-                for model in self._pending_reload.values()
-            ],
-            return_exceptions=True,
-        )
-        reload_failures = [r for r in reload_results if isinstance(r, BaseException)]
-        if reload_failures:
-            raise reload_failures[0]
+        for models in phases:
+            failures: list[Exception] = []
+            for model_settings in models:
+                if self._closing:
+                    return
+                try:
+                    await self._dispatcher.dispatch_update_to_worker(
+                        worker,
+                        ModelUpdateMessage.model_validate(
+                            {
+                                "update_type": ModelUpdateType.Load,
+                                "model_settings": model_settings,
+                            }
+                        ),
+                    )
+                except Exception as error:
+                    failures.append(error)
+            if failures:
+                raise failures[0]
 
     def _model_key(self, model_settings: ModelSettings) -> tuple[str, str]:
         return (model_settings.name, model_settings.version or "")
