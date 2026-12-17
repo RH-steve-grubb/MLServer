@@ -66,7 +66,8 @@ async def test_automatic_failed_acquisition_retires_only_candidate(
     # Purpose: Exercise the actual SIGCHLD replacement path at partial queue and
     # pre/post-start acquisition failures, including failed retirement.
     # Expect: Only the candidate retires or remains cleanup-owned; a healthy sibling
-    # serves committed metadata and the existing one-attempt policy is preserved.
+    # serves committed metadata and permanent acquisition failures remain
+    # distinct from the capacity-retry path.
     # Method: Kill one of two real workers, inject acquisition faults, wait for the
     # restart handler's completion marker and inspect native queues, routing and
     # recorded errors.

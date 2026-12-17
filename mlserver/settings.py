@@ -7,6 +7,7 @@ import re
 import sys
 import uuid
 import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -20,12 +21,13 @@ from typing import (
 from typing_extensions import Self
 from pydantic import (
     ImportString,
+    ConfigDict,
     Field,
     AliasChoices,
     field_validator,
     ValidationError,
 )
-from pydantic import model_validator
+from pydantic import BaseModel, model_validator
 from pydantic._internal._validators import import_string
 import pydantic_settings
 from pydantic_settings import SettingsConfigDict
@@ -325,6 +327,22 @@ class CORSSettings(BaseSettings):
     """Sets a maximum time in seconds for browsers to cache CORS responses"""
 
 
+class ModelMemoryEstimate(BaseModel):
+    """Measured bytes per native model copy within one named allocation.
+
+    Preparation is additional temporary memory. Execution covers the supported
+    input/concurrency envelope; margin covers measurement and allocator variation.
+    These estimates exclude process/IPC overhead and inference input reservations.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    resident_bytes: int = Field(gt=0, strict=True)
+    preparation_bytes: int = Field(ge=0, strict=True)
+    execution_bytes: int = Field(ge=0, strict=True)
+    margin_bytes: int = Field(ge=0, strict=True)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         protected_namespaces=(),
@@ -357,6 +375,64 @@ class Settings(BaseSettings):
 
     Model-control messages retain multiprocessing queues in either mode.
     """
+
+    model_memory_budgets: dict[str, int] = Field(default_factory=dict)
+    """Opt-in model-memory byte budgets keyed by explicit allocation identifiers.
+
+    Deduct main-process/IPC costs, uncharged worker costs, inference input
+    allowances and platform headroom first. Explicit worker allowances share
+    these budgets.
+    Identical keys share capacity across pools
+    in this server; they do not coordinate independent server processes or pods.
+    """
+
+    model_memory_worker_overhead: dict[str, int] = Field(default_factory=dict)
+    """Persistent bytes per worker by allocation, including retained contexts.
+
+    These charges survive model unload and end only after worker retirement.
+    Omitted costs must be covered by separately provisioned fixed headroom.
+    Main-process, ingress and response memory require separate headroom.
+    """
+
+    @field_validator("model_memory_worker_overhead", mode="before")
+    @classmethod
+    def _validate_worker_memory_overhead(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and any(
+            not isinstance(key, str)
+            or not key.strip()
+            or type(amount) is not int
+            or amount < 0
+            for key, amount in value.items()
+        ):
+            raise ValueError(
+                "Worker memory overhead requires named nonnegative byte amounts"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_worker_memory_allocations(self) -> "Settings":
+        if (
+            self.model_memory_budgets
+            and self.model_memory_worker_overhead.keys()
+            - self.model_memory_budgets.keys()
+        ):
+            raise ValueError(
+                "Worker memory overhead requires known model memory allocations"
+            )
+        return self
+
+    @field_validator("model_memory_budgets", mode="before")
+    @classmethod
+    def _validate_model_memory_budgets(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and any(
+            not isinstance(key, str)
+            or not key.strip()
+            or type(amount) is not int
+            or amount <= 0
+            for key, amount in value.items()
+        ):
+            raise ValueError("Model memory budgets require named positive byte amounts")
+        return value
 
     inference_max_outstanding_per_pool: int | None = Field(default=None, gt=0)
     """Maximum outstanding logical inference requests per pool, or disabled."""
@@ -687,6 +763,30 @@ class ModelParameters(BaseSettings):
 
     preparation_thread: bool = False
     """Use bounded threaded preparation in supporting runtimes; disabled by default."""
+
+    memory_requirements: Any = Field(default_factory=dict)
+    """Measured per-copy memory estimates for the server's allocation identifiers.
+
+    Required when model memory budgets are enabled. CPU and device allocations
+    use distinct keys; pool identifiers and CUDA device indices do not define
+    memory allocation identity. Disabled budgets leave loading unchanged.
+    """
+
+    @field_validator("memory_requirements", mode="before")
+    @classmethod
+    def _coerce_memory_requirements(cls, value: Any) -> Any:
+        """Keep legacy arbitrary values while normalizing valid estimate maps."""
+        if not isinstance(value, Mapping):
+            return value
+        try:
+            return {
+                key: ModelMemoryEstimate.model_validate(estimate)
+                for key, estimate in value.items()
+            }
+        except (TypeError, ValidationError):
+            # Budget-enabled admission performs strict validation. Disabled
+            # budgets retain the legacy extra-field behavior.
+            return value
 
     @field_validator("version", mode="before")
     @classmethod

@@ -16,6 +16,7 @@ from fastapi import Request, Response, status
 
 from ..settings import Settings
 from ..inference_capacity import InferenceCapacity
+from ..model_capacity import ModelCapacity
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector
 
@@ -92,11 +93,36 @@ class _InferenceCapacityCollector(Collector):
         )
 
 
+class _ModelCapacityCollector(Collector):
+    def __init__(self, capacity: ModelCapacity) -> None:
+        self._capacity = capacity
+
+    def collect(self) -> Iterator[Metric]:
+        snapshot = self._capacity.snapshot()
+        budget = GaugeMetricFamily(
+            "mlserver_model_memory_budget_bytes",
+            "Configured model memory budgets",
+            labels=["allocation"],
+        )
+        reserved = GaugeMetricFamily(
+            "mlserver_model_memory_reserved_bytes",
+            "Estimated memory still promised to model owners",
+            labels=["allocation", "phase"],
+        )
+        for allocation, usage in snapshot.items():
+            budget.add_metric([allocation], usage.budget)
+            for phase in ("preparing", "resident", "recovery", "worker"):
+                reserved.add_metric([allocation, phase], getattr(usage, phase))
+        yield budget
+        yield reserved
+
+
 class PrometheusEndpoint:
     def __init__(self, settings: Settings):
         self._settings = settings
         configure_metrics(self._settings)
         self.inference_capacity: InferenceCapacity | None = None
+        self.model_capacity: ModelCapacity | None = None
 
     @property
     def _registry(self) -> CollectorRegistry:
@@ -116,6 +142,10 @@ class PrometheusEndpoint:
             # metrics are collected from Prometheus multiprocess files.
             metrics = CollectorRegistry()
             metrics.register(_InferenceCapacityCollector(self.inference_capacity))
+            output += generate_latest(metrics)
+        if self.model_capacity is not None and self.model_capacity.enabled:
+            metrics = CollectorRegistry()
+            metrics.register(_ModelCapacityCollector(self.model_capacity))
             output += generate_latest(metrics)
         return Response(
             output,

@@ -117,6 +117,12 @@ curl http://localhost:8080/v2/runtimes
 
 ## Extra Model Parameters
 
+`parameters.memory_requirements` supplies measured per-copy resident, preparation,
+execution and safety-margin byte estimates for each assigned allocation. It is
+required when server model memory budgets are enabled; when budgets are
+disabled, legacy non-accounting values remain ignored for admission. See
+[model memory reservations](../engineering/model-memory.md).
+
 `parameters.preparation_thread` enables bounded preparation in a dedicated thread
 for the four built-in runtimes. It defaults to `false`; the environment default
 is `MLSERVER_MODEL_PREPARATION_THREAD`. See

@@ -42,6 +42,13 @@ See [model preparation](../engineering/model-preparation.md) and the
 
 ## Settings
 
+`model_memory_budgets` enables allocation-based reservations for native model
+loading, residency, replacement and worker recovery. It defaults to `{}`
+(disabled). See [model memory reservations](../engineering/model-memory.md)
+for measured estimates, replica accounting, failure behavior and metrics.
+`model_memory_worker_overhead` supplies per-worker persistent allowances,
+including process, device-context and allocator retention costs.
+
 ```{eval-rst}
 
 .. autopydantic_settings:: mlserver.settings.Settings

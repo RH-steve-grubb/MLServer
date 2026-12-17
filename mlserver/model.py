@@ -29,6 +29,7 @@ from .types import (
 
 if TYPE_CHECKING:
     from .parallel.dispatcher import Dispatcher
+    from .model_capacity import MemoryReservation
 
 
 def _generate_metadata_index(
@@ -55,6 +56,7 @@ class MLModel:
     _retire_routes: tuple[Callable[[], None], ...] = ()
     _pending_worker_swaps: Collection[object] = ()
     _dispatcher: "Dispatcher | None" = None
+    _memory_reservation: "MemoryReservation | None" = None
 
     def __init__(self, settings: ModelSettings):
         self._settings = settings

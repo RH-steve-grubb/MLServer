@@ -1,4 +1,4 @@
-"""A dependency wait retains replacement capacity without retrying bad replay."""
+"""A dependency wait retains replacement capacity; bad replay is not retried."""
 
 import asyncio
 from pathlib import Path

@@ -4,6 +4,7 @@ import signal
 from mlserver.repository.factory import ModelRepositoryFactory
 
 from .inference_capacity import InferenceCapacity
+from .model_capacity import ModelCapacity
 from .model import MLModel
 from .settings import Settings, ModelSettings, log_runtime_security_mode
 from .logging import configure_logger
@@ -22,6 +23,7 @@ HANDLED_SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGQUIT]
 class MLServer:
     def __init__(self, settings: Settings):
         self._settings = settings
+        self._model_capacity = ModelCapacity(settings.model_memory_budgets)
         self._live: bool = False
         self._stop_task: asyncio.Task | None = None
         self._stop_result: asyncio.Future[None] | None = None
@@ -47,6 +49,7 @@ class MLServer:
             self._inference_pool_registry = InferencePoolRegistry(
                 self._settings,
                 on_worker_stop=on_worker_stop,
+                model_capacity=self._model_capacity,
             )
 
         self._model_registry = self._create_model_registry()
@@ -60,6 +63,7 @@ class MLServer:
                 self._settings.inference_max_input_bytes,
             )
         if self._metrics_server is not None:
+            self._metrics_server._endpoint.model_capacity = self._model_capacity
             self._metrics_server._endpoint.inference_capacity = (
                 self._model_registry._admission.capacity
             )
@@ -92,6 +96,7 @@ class MLServer:
                 on_model_load=on_model_load,
                 on_model_unload=on_model_unload,
                 model_operation_timeout=self._settings.model_operation_timeout,
+                model_capacity=self._model_capacity,
             )
 
         # Batch the main-process ParallelModel before dispatching merged
@@ -106,11 +111,18 @@ class MLServer:
             self.remove_custom_handlers,
             self._inference_pool_registry.unload_model,
         ]
+        pool_registry = self._inference_pool_registry
         return MultiModelRegistry(
             on_model_load=on_model_load,
             on_model_unload=on_model_unload,
             model_initialiser=self._inference_pool_registry.model_initialiser,
             model_operation_timeout=self._settings.model_operation_timeout,
+            model_capacity=self._model_capacity,
+            capacity_replicas=lambda settings: (
+                self._settings.parallel_workers
+                if pool_registry._should_load_model(settings)
+                else 1
+            ),
         )
 
     def _configure_logger(self):

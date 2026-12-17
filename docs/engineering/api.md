@@ -582,6 +582,8 @@ class MyModel(MLModel):
 | `metrics_endpoint` | string | `/metrics` | Prometheus scrape path (null to disable) |
 | `parallel_workers` | int | `1` | Worker processes per pool. Zero disables parallel inference. Negative server values are rejected. |
 | `parallel_workers_timeout` | int | `5` | Worker shutdown grace timeout (seconds) |
+| `model_memory_budgets` | object | `{}` | Opt-in byte budgets by explicit allocation identifier. See [model memory reservations](model-memory.md). |
+| `model_memory_worker_overhead` | object | `{}` | Persistent bytes per worker by allocation, retained until worker retirement. |
 | `inference_max_outstanding_per_pool` | int | null | Maximum outstanding logical inference requests per pool. Main-process models share one limit. |
 | `inference_input_budget_bytes` | int | null | Replica-wide inference input reservation budget in bytes. |
 | `inference_max_input_bytes` | int | null | Per-request or per-call input size limit and reservation in bytes. Set both input byte settings together. |
@@ -621,6 +623,7 @@ class MyModel(MLModel):
 | `parameters.version` | string | No | Model version |
 | `parameters.uri` | string | No | Path to model artifact |
 | `parameters.preparation_thread` | bool | No | Opt into bounded threaded preparation in supporting runtimes; defaults to `false`. See [model preparation](model-preparation.md) for runtime support, capacity and lifecycle behavior. |
+| `parameters.memory_requirements` | object | No | Measured per-copy resident, preparation, execution and margin bytes by allocation. Required when model memory budgets are enabled; legacy non-accounting values remain ignored when budgets are disabled. See [model memory reservations](model-memory.md). |
 | `parameters.content_type` | string | No | Default codec for this model |
 | `max_batch_size` | int | No | Adaptive batching max batch size |
 | `max_batch_time` | float | No | Adaptive batching max wait time (seconds) |

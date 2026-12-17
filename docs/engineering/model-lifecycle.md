@@ -210,7 +210,9 @@ independent worker cleanup and the existing bounded replacement obligation.
 Unreleased sockets remain owned by the transport, independently of child exit and
 queue retirement. Replay keeps its initiating error and exposes a secondary
 `cleanup_error`; failed cleanup stays observable and unfinished resources stay
-owned. This does not add a restart retry loop.
+owned. Temporary capacity rejection retains one cancellable replacement owner
+with capped backoff; permanent replay or acquisition failures remain terminal
+for that attempt.
 
 Automatic replacement includes queue allocation and process start in that same
 rollback boundary. An acquisition failure retires only the candidate acquired by
@@ -543,9 +545,11 @@ its owner; inheriting a nested context does not create independent ownership.
 
 Restart obligations wait for staged publication and recovery outside the pool
 lock and initialization deadline. Actual spawn/replay retains its configured
-deadline and is attempted once; failure is logged without an automatic retry
-loop. Close cancels pending dependency/lock waiters and joins accepted startup,
-retaining any unresolved worker owner instead of allowing late publication.
+deadline. Permanent spawn/replay failures are logged without an automatic
+retry loop; temporary model-capacity rejection follows the pool-owned bounded
+backoff policy described in the memory-reservation contract. Close cancels
+pending dependency/lock waiters and joins accepted startup, retaining any
+unresolved worker owner instead of allowing late publication.
 After startup settles, a final bounded sweep collects children which registered
 after the first sweep. Close preserves earlier cleanup failures even if this
 additional sweep succeeds.

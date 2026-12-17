@@ -10,6 +10,12 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from prometheus_client import Counter
 
 from ..model import MLModel
+from ..model_capacity import (
+    ModelCapacity,
+    ModelCapacityExhausted,
+    MemoryReservation,
+)
+from ..errors import ModelValidationError
 from ..registry import _LoadObserver, _LoadOutcome, _model_load_hook
 from ..utils import defer_cancellation, with_operation_lock, create_task_independent
 from ..types import InferenceRequest, InferenceResponse
@@ -68,14 +74,24 @@ class _RecoveryObservers(list[_LoadObserver]):
 InferencePoolHook = Callable[[Worker], Awaitable[None]]
 
 
-def _spawn_worker(pool: "InferencePool") -> Worker:
-    worker = Worker(
-        pool._settings,
-        pool._responses,
-        pool._env,
-        pool._on_worker_load,
-        pool._on_worker_unload,
-    )
+def _spawn_worker(
+    pool: "InferencePool", reservation: MemoryReservation | None = None
+) -> Worker:
+    try:
+        worker = Worker(
+            pool._settings,
+            pool._responses,
+            pool._env,
+            pool._on_worker_load,
+            pool._on_worker_unload,
+        )
+    except BaseException:
+        if reservation is not None:
+            reservation.release()
+        raise
+    if reservation is not None:
+        pool._worker_reservations[worker] = reservation
+        pool._unassigned_worker_reservations.discard(reservation)
     # Worker construction is lightweight. Own it before queue acquisition and
     # start(), which can raise even after exposing a native child.
     pool._unstarted_workers.add(worker)
@@ -153,6 +169,7 @@ class InferencePool:
         on_worker_stop: Sequence[InferencePoolHook] = [],
         on_worker_load: Sequence[WorkerModelHook] = [],
         on_worker_unload: Sequence[WorkerModelHook] = [],
+        model_capacity: ModelCapacity | None = None,
     ):
         self._on_worker_stop = on_worker_stop
         self._on_worker_load = on_worker_load
@@ -178,12 +195,22 @@ class InferencePool:
         # incarnation reuses their PID. Keep both resource owners by identity.
         self._closing_workers: dict[int, Worker] = {}
         self._restart_tasks: set[asyncio.Task] = set()
+        self._restart_lock = asyncio.Lock()
         self._recovery_task: asyncio.Task | None = None
         self._staged: dict[ParallelModel, asyncio.Future] = {}
         self._quarantined_workers: dict[int, Worker] = {}
         self._retired_models: WeakSet[MLModel] = WeakSet()
         self._operation_lock = asyncio.Lock()
         self._settings = settings.model_copy(deep=True)
+        self._model_capacity = (
+            model_capacity
+            if model_capacity is not None
+            else ModelCapacity(settings.model_memory_budgets)
+        )
+        self._memory_reservations: set[MemoryReservation] = set()
+        self._load_reservations: dict[str, MemoryReservation] = {}
+        self._worker_reservations: dict[Worker, MemoryReservation] = {}
+        self._unassigned_worker_reservations: set[MemoryReservation] = set()
         self._response_queue: Queue[ModelResponseMessage] | None = None
         self._owned_dispatcher: Dispatcher | None = None
         self._transport_directory: TemporaryDirectory[str] | None = None
@@ -227,6 +254,14 @@ class InferencePool:
     async def _activate(self) -> None:
         if self._closing:
             raise InferencePoolUnavailable(self.name)
+        reservations = self._model_capacity.reserve_workers(
+            self._settings.model_memory_worker_overhead,
+            self._settings.parallel_workers,
+            self.name,
+        )
+        self._unassigned_worker_reservations.update(
+            reservation for reservation in reservations if reservation is not None
+        )
         configure_inference_pool(self._settings)
         self._response_queue = Queue()
         if self._settings.parallel_inference_transport == "zmq":
@@ -244,10 +279,14 @@ class InferencePool:
             worker_start_timeout=self._settings.worker_start_timeout,
         )
         self._dispatcher.start()
-        for _ in range(self._settings.parallel_workers):
+        for reservation in reservations:
             if self._closing:
                 raise InferencePoolUnavailable(self.name)
-            worker = _spawn_worker(self)
+            worker = (
+                _spawn_worker(self, reservation)
+                if reservation is not None
+                else _spawn_worker(self)
+            )
             assert worker.pid is not None
             self._workers[worker.pid] = worker
             self._starting_workers.pop(worker.pid, None)
@@ -340,6 +379,7 @@ class InferencePool:
                 )
             else:
                 self._closing_workers.pop(id(worker), None)
+                self._release_worker_reservation(worker)
 
             # Restart independently of the signal handler and its inherited
             # timeout context. Keep each owner until its result is observed.
@@ -375,13 +415,44 @@ class InferencePool:
         await self._finish_restart()
 
     async def _finish_restart(self) -> None:
-        try:
-            await self._start_worker()
-        except Exception:
-            logger.error(
-                f"Failed to start replacement worker on {self.name}",
-                exc_info=True,
-            )
+        # Serialize replacement owners and retain one cancellable owner while
+        # temporary capacity exhaustion is resolved. This is a single retry
+        # obligation per pool with capped exponential backoff, not a queue of
+        # restart attempts.
+        async with self._restart_lock:
+            delay = 0.5
+            while not self._closing:
+                if self._live_worker_count() >= self._settings.parallel_workers:
+                    return
+                try:
+                    await self._start_worker()
+                    return
+                except ModelCapacityExhausted:
+                    logger.warning(
+                        "Replacement worker for %s is waiting for model memory "
+                        "capacity; retrying with backoff",
+                        self.name,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 5.0)
+                except Exception:
+                    logger.error(
+                        f"Failed to start replacement worker on {self.name}",
+                        exc_info=True,
+                    )
+                    return
+
+    def _live_worker_count(self) -> int:
+        owners = {
+            *self._workers.values(),
+            *self._starting_workers.values(),
+            *self._closing_workers.values(),
+            *self._unstarted_workers,
+        }
+        return sum(
+            worker.pid is not None and worker.exitcode is None for worker in owners
+        )
 
     async def _start_worker(self) -> Worker | None:
         # Wait without the pool lock: lifecycle completion may need that lock.
@@ -406,14 +477,31 @@ class InferencePool:
     async def _initialize_worker(self) -> Worker | None:
         if self._closing:
             return None
+        if self._model_capacity.enabled:
+            if self._live_worker_count() >= self._settings.parallel_workers:
+                raise ModelCapacityExhausted("No unused worker memory reservation slot")
+        reservation = self._model_capacity.reserve_recovery(
+            [
+                *self._worker_registry.models,
+                *[model.settings for model in self._pending_reload.values()],
+            ],
+            self.name,
+            self._settings.model_memory_worker_overhead,
+        )
         # Spawn may acquire queues or expose a child before returning. The
         # operation lock serializes attempts; select only this attempt's new
         # owner, leaving older failed cleanup and healthy siblings untouched.
         unstarted = self._unstarted_workers.copy()
         try:
-            worker = _spawn_worker(self)
+            worker = (
+                _spawn_worker(self, reservation)
+                if reservation is not None
+                else _spawn_worker(self)
+            )
         except (Exception, asyncio.CancelledError) as primary:
             for candidate in self._unstarted_workers - unstarted:
+                if reservation is not None:
+                    self._worker_reservations[candidate] = reservation
                 try:
                     await self._rollback_worker(candidate)
                 except (Exception, asyncio.CancelledError) as cleanup:
@@ -422,8 +510,15 @@ class InferencePool:
                         "Replacement acquisition rollback failed; owner retained",
                         exc_info=True,
                     )
+            if (
+                reservation is not None
+                and reservation not in self._worker_reservations.values()
+            ):
+                reservation.release()
             raise
         assert worker.pid is not None
+        if reservation is not None:
+            self._worker_reservations[worker] = reservation
         # Own the PID before registration can suspend, without making this
         # child routable or eligible for lifecycle update broadcasts.
         self._starting_workers[worker.pid] = worker
@@ -463,6 +558,9 @@ class InferencePool:
                 self._starting_workers.pop(worker.pid, None)
 
         if not self._closing:
+            owned = self._worker_reservations.get(worker)
+            if owned is not None and not owned.finish_recovery():
+                self._worker_reservations.pop(worker, None)
             self._dispatcher.on_worker_ready(worker)
             logger.info(
                 f"New worker with PID {worker.pid} on {self.name} is now ready."
@@ -474,6 +572,11 @@ class InferencePool:
             self._dispatcher.revoke_worker(worker, -1)
             return None
         return worker
+
+    def _release_worker_reservation(self, worker: Worker) -> None:
+        reservation = self._worker_reservations.pop(worker, None)
+        if reservation is not None:
+            reservation.release()
 
     async def _rollback_worker(self, worker: Worker) -> None:
         # Transfer before revocation: it can remove the active entry and fail.
@@ -507,6 +610,7 @@ class InferencePool:
                     except (Exception, asyncio.CancelledError) as error:
                         failures.append(error)
                 await worker.retire_queues(self._settings.parallel_workers_timeout)
+                self._release_worker_reservation(worker)
             except (Exception, asyncio.CancelledError) as error:
                 failures.append(error)
             else:
@@ -570,12 +674,32 @@ class InferencePool:
         # every live worker acknowledges preparation.
         prepared: ModelUpdateMessage | None = None
         parallel_model: ParallelModel | None = None
+        reservation = model._memory_reservation
+        if reservation is not None:
+            # Rejection of an existing owner must not retire it. Claiming also
+            # excludes another pool using this candidate while still preparing.
+            reservation.claim_for_pool(
+                self._model_capacity, self._settings.parallel_workers, self
+            )
         try:
             load_message = ModelUpdateMessage(
                 update_type=ModelUpdateType.Load,
                 model_settings=model.settings,  # type: ignore
                 rollback=reload,
             )
+            if reservation is None:
+                reservation = self._model_capacity.reserve(
+                    model.settings, self._settings.parallel_workers, pool=self.name
+                )
+                if reservation is not None:
+                    reservation.claim_for_pool(
+                        self._model_capacity, self._settings.parallel_workers, self
+                    )
+            if reservation is not None:
+                model._memory_reservation = reservation
+                self._memory_reservations.add(reservation)
+                self._load_reservations[load_message.id] = reservation
+                reservation.check_settings(model.settings)
             await self._dispatch_owned(load_message, model)
             prepared = load_message
             if self._closing:
@@ -624,6 +748,8 @@ class InferencePool:
     def _commit_model(self, model: ParallelModel, reload: bool) -> None:
         if self._closing:
             raise InferencePoolUnavailable(self.name)
+        if model._memory_reservation is not None:
+            model._memory_reservation.activate()
         if reload:
             self._pending_reload[self._model_key(model.settings)] = model
             if model in self._staged:
@@ -654,7 +780,18 @@ class InferencePool:
         if self._closing:
             raise InferencePoolUnavailable(self.name)
         await self._settle_recovery()
+        reservation = model._memory_reservation
+        if reservation is None and self._model_capacity.enabled:
+            raise ModelValidationError(
+                "Budgeted model unloads require the model's reservation owner"
+            )
+        if reservation is not None and reservation._pool_owner is not self:
+            # No native work belongs to this pool, or rollback already settled
+            # for this candidate. Another wrapper must not unload the old model
+            # by name, nor release another owner's reservation.
+            return model
         if model in self._retired_models:
+            self._release_model_reservation(model._memory_reservation)
             return self._wrap(model)
         key = self._model_key(model.settings)
         pending_model = self._pending_reload.pop(key, None)
@@ -679,6 +816,7 @@ class InferencePool:
                 else None
             ),
         )
+        self._release_model_reservation(model._memory_reservation)
 
         # Wrap the model in the ParallelModel class so that the main process
         # does not load/unload the model (only done on workers)
@@ -687,11 +825,21 @@ class InferencePool:
         return ParallelModel(model, self._dispatcher)
 
     def _wrap(self, model: MLModel) -> ParallelModel:
-        return (
+        wrapped = (
             model
             if isinstance(model, ParallelModel)
             else ParallelModel(model, self._dispatcher)
         )
+        wrapped._memory_reservation = model._memory_reservation
+        return wrapped
+
+    def _release_model_reservation(self, reservation: MemoryReservation | None) -> None:
+        if reservation is not None:
+            reservation.release_from_pool(self)
+            self._memory_reservations.discard(reservation)
+            for message_id, owned in list(self._load_reservations.items()):
+                if owned is reservation:
+                    del self._load_reservations[message_id]
 
     def _retire(self, model: MLModel) -> None:
         self._retired_models.add(model)
@@ -891,6 +1039,7 @@ class InferencePool:
                 )
                 if rollback_settlement.primary_error is not None:
                     raise rollback_settlement.primary_error
+                self._release_model_reservation(self._load_reservations.get(message.id))
             elif failed is not None:
                 # An unacknowledged unload is unsafe to replay by name: a second
                 # unload could remove the replacement which the first committed.
@@ -1080,6 +1229,9 @@ class InferencePool:
             cleanup_errors.append(
                 RuntimeError("Worker cleanup remains owned after restart settlement")
             )
+        for reservation in self._unassigned_worker_reservations:
+            reservation.release()
+        self._unassigned_worker_reservations.clear()
         if cleanup_errors:
             # Track cleanup failures
             self._increment_cleanup_failure_metric(self.env_hash or self._pool_gid)
@@ -1094,6 +1246,13 @@ class InferencePool:
             # Release before the registry allows this hash to be reused.
             # On failed/uncertain close the environment remains owned above.
             self._env.close()
+        # Terminal close confirmed workers, transports and parent resources.
+        # Failed close keeps these promises inspectable rather than crediting
+        # a caller whose shutdown wait merely expired.
+        for reservation in list(self._memory_reservations):
+            self._release_model_reservation(reservation)
+        for worker in list(self._worker_reservations):
+            self._release_worker_reservation(worker)
 
     async def _close_workers(self) -> None:
         cleanup_errors: list[BaseException] = []
@@ -1157,6 +1316,7 @@ class InferencePool:
                 self._dispatcher.confirm_worker_exit(worker)
                 await worker.retire_queues(self._settings.parallel_workers_timeout)
                 self._closing_workers.pop(id(worker), None)
+                self._release_worker_reservation(worker)
             except (Exception, asyncio.CancelledError) as error:
                 cleanup_errors.append(error)
                 continue

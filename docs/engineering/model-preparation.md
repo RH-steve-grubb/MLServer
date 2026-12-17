@@ -7,6 +7,10 @@ booster from a file. ONNX reads and parses its graph, creates a native session a
 any configured CUDA Graph buffers, and extracts metadata. The default remains
 synchronous preparation for all four runtimes.
 
+[Model memory reservations](model-memory.md) can separately bound the memory
+promised to preparation, residency, replacement and worker recovery. The helper's
+one-job bound controls preparation concurrency; it is not a memory budget.
+
 To opt into bounded preparation in a dedicated thread, put this in the model's
 `model-settings.json`:
 
@@ -66,7 +70,15 @@ If disposal raises after cancellation or load invalidation, the process retains
 the exact result, callback, cleanup error and initiating interruption before
 clearing diagnostic frames. The original interruption still propagates with
 `cleanup_error` and `preparation_cleanup` attributes; the latter identifies the
-retained owner. Helper capacity is not returned. Further preparation and shutdown
+retained owner. Registry cleanup also associates owners created by nested runtime
+preparation tasks and load hooks with the exact candidate, so their reservation
+remains charged even when a hook fails or translates/handles a child interruption.
+Repeated hooks merge the same owner by identity, and rejected hook wrappers do
+not inherit the candidate's disposal owners.
+The registry also checks those owners after preparation reports success; a
+runtime cannot hide an unresolved child disposal by catching its interruption
+and returning `True`.
+Helper capacity is not returned. Further preparation and shutdown
 report `ModelLoadError` with the retained cleanup failure. This is an explicitly
 unrecoverable process state requiring a process restart; callbacks are not
 automatically retried, and repeated cancellation or shutdown cannot erase the

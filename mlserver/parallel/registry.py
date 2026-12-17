@@ -9,6 +9,7 @@ from ..errors import ModelValidationError
 from ..settings import ModelSettings
 from ..utils import to_absolute_path, create_task_independent
 from ..model import MLModel
+from ..model_capacity import ModelCapacity
 from ..utils import defer_cancellation, with_operation_lock
 from weakref import WeakValueDictionary
 from ..settings import Settings
@@ -62,8 +63,14 @@ class InferencePoolRegistry:
         on_worker_stop: Sequence[InferencePoolHook] = [],
         on_worker_load: Sequence[WorkerModelHook] = [],
         on_worker_unload: Sequence[WorkerModelHook] = [],
+        model_capacity: ModelCapacity | None = None,
     ):
         self._settings = settings
+        self._model_capacity = (
+            model_capacity
+            if model_capacity is not None
+            else ModelCapacity(settings.model_memory_budgets)
+        )
         self._operation_locks: WeakValueDictionary[str | None, asyncio.Lock] = (
             WeakValueDictionary()
         )
@@ -83,6 +90,7 @@ class InferencePoolRegistry:
             on_worker_stop=on_worker_stop,
             on_worker_load=on_worker_load,
             on_worker_unload=on_worker_unload,
+            model_capacity=self._model_capacity,
         )
         self._pools: dict[str, InferencePool] = {}
 
@@ -102,6 +110,7 @@ class InferencePoolRegistry:
                 on_worker_stop=self._on_worker_stop,
                 on_worker_load=self._on_worker_load,
                 on_worker_unload=self._on_worker_unload,
+                model_capacity=self._model_capacity,
             )
         try:
             os.makedirs(self._settings.environments_dir, exist_ok=True)
@@ -248,6 +257,7 @@ class InferencePoolRegistry:
             on_worker_stop=self._on_worker_stop,
             on_worker_load=self._on_worker_load,
             on_worker_unload=self._on_worker_unload,
+            model_capacity=self._model_capacity,
         )
         self._pools[env_hash] = pool
         return pool
@@ -281,6 +291,7 @@ class InferencePoolRegistry:
                 on_worker_stop=self._on_worker_stop,
                 on_worker_load=self._on_worker_load,
                 on_worker_unload=self._on_worker_unload,
+                model_capacity=self._model_capacity,
             )
             self._pools[inference_pool_gid] = pool
             return pool
@@ -306,6 +317,7 @@ class InferencePoolRegistry:
             on_worker_stop=self._on_worker_stop,
             on_worker_load=self._on_worker_load,
             on_worker_unload=self._on_worker_unload,
+            model_capacity=self._model_capacity,
         )
         # Transfer extraction ownership only once the pool is retained. Close
         # may have begun while extraction was awaited, before a pool existed.
@@ -417,6 +429,11 @@ class InferencePoolRegistry:
         self, model: MLModel, *, loading: bool = False
     ) -> asyncio.Lock:
         """Resolve pool identity and return its shared operation lock."""
+        if not loading:
+            prepared = self._pool_for_dispatcher(model)
+            if prepared is not None:
+                key, _ = prepared
+                return self._operation_locks.setdefault(key, asyncio.Lock())
         if not self._should_load_model(model.settings):
             # No pool resources are accessed for this no-op.
             return asyncio.Lock()
@@ -445,6 +462,21 @@ class InferencePoolRegistry:
 
         key = env_hash if env_hash is not None else gid or None
         return self._operation_locks.setdefault(key, asyncio.Lock())
+
+    def _pool_for_dispatcher(
+        self, model: MLModel
+    ) -> tuple[str | None, InferencePool] | None:
+        """Keep a frontend wrapper bound to its actual native cleanup owner."""
+        if model._dispatcher is None:
+            return None
+        for key, pool in [
+            (None, self._default_pool),
+            *self._pools.items(),
+            *self._failed_pools.items(),
+        ]:
+            if pool is not None and pool._owned_dispatcher is model._dispatcher:
+                return key, pool
+        return None
 
     @with_operation_lock(lambda self, model: self._get_pool_lock(model, loading=True))
     @defer_cancellation(
@@ -484,17 +516,20 @@ class InferencePoolRegistry:
     async def unload_model(self, model: MLModel) -> MLModel:
         if self._closing:
             raise InferencePoolUnavailable()
-        if not self._should_load_model(model.settings):
+        prepared = self._pool_for_dispatcher(model)
+        if prepared is not None:
+            _, pool = prepared
+        elif not self._should_load_model(model.settings):
             # Skip unload if model has disabled parallel workers
             return model
-
-        try:
-            pool = await self._find(model)
-        except (EnvironmentNotFound, KeyError, AttributeError):
-            logger.debug(
-                f"No pool found for model '{model.settings.name}' during unload"
-            )
-            return model
+        else:
+            try:
+                pool = await self._find(model)
+            except (EnvironmentNotFound, KeyError, AttributeError):
+                logger.debug(
+                    f"No pool found for model '{model.settings.name}' during unload"
+                )
+                return model
 
         try:
             unloaded = await pool.unload_model(model)
