@@ -402,6 +402,48 @@ async def test_load_stale_cleanup_attempts_all_with_failures(
     assert all_models[0].version == "v1.2.3"
 
 
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (asyncio.CancelledError(), ModelUnloadError),
+        (
+            BaseExceptionGroup("cleanup", [asyncio.CancelledError(), RuntimeError()]),
+            ModelUnloadError,
+        ),
+        (BaseExceptionGroup("fatal", [SystemExit()]), BaseExceptionGroup),
+    ],
+    ids=["cancelled", "mixed", "fatal"],
+)
+async def test_stale_cleanup_interruption(
+    model_repository_handlers,
+    model_registry,
+    sum_model_settings,
+    mocker,
+    failure,
+    expected,
+):
+    # Only the stale instance's unload fails. The management caller must
+    # observe that failure, keep the published version and be able to retry
+    # disposal of the exact old instance through an explicit unload.
+    stale = sum_model_settings.model_copy(deep=True)
+    stale.parameters.version = "stale"
+    old = await model_registry.load(stale)
+    unload = mocker.patch.object(old, "unload", side_effect=[failure, True])
+    try:
+        with pytest.raises(expected) as error:
+            await model_repository_handlers.load(stale.name)
+        if expected is ModelUnloadError:
+            assert isinstance(error.value.__cause__, type(failure))
+        else:
+            assert error.value is failure
+        current = await model_registry.get_model(stale.name)
+        assert current.ready and current.version == sum_model_settings.version
+        assert unload.await_count == 1
+    finally:
+        await model_repository_handlers.unload(stale.name)
+    assert unload.await_count == 2
+
+
 async def test_load_serializes_same_model_operations(
     model_repository_handlers: ModelRepositoryHandlers,
     sum_model: SumModel,

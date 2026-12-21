@@ -3,7 +3,7 @@ from weakref import WeakValueDictionary
 
 from ..utils import defer_cancellation, with_operation_lock
 from ..settings import ModelSettings, DEFAULT_MODEL_OPERATION_TIMEOUT
-from ..registry import MultiModelRegistry
+from ..registry import MultiModelRegistry, _contains_fatal_group_member
 from ..repository import ModelRepository
 from ..errors import ModelNotFound, ModelUnloadError
 from ..types import (
@@ -156,17 +156,23 @@ class ModelRepositoryHandlers:
                 ],
                 return_exceptions=True,
             )
-            # Check for failures and raise if any occurred
+            # A cancelled child is a result here. Cancellation of the caller
+            # still propagates directly from gather. Keep fatal leaves intact.
             unload_failures = [
-                result for result in results if isinstance(result, Exception)
+                result for result in results if isinstance(result, BaseException)
             ]
+            for failure in unload_failures:
+                if _contains_fatal_group_member(failure) or not isinstance(
+                    failure, (Exception, asyncio.CancelledError, BaseExceptionGroup)
+                ):
+                    raise failure
             if unload_failures:
                 raise ModelUnloadError(
                     f"Failed to cleanup {len(unload_failures)} of "
                     f"{len(stale_versions)} stale version(s) of model {name} "
                     f"during repository load sync. A busy version may still be "
                     "serving and resources may still be held."
-                )
+                ) from unload_failures[0]
 
         return True
 
