@@ -1,5 +1,6 @@
 import pytest
 import asyncio
+import json
 from unittest.mock import patch
 
 from mlserver.errors import (
@@ -11,6 +12,7 @@ from mlserver.errors import (
 from mlserver.registry import MultiModelRegistry
 from mlserver.parallel.errors import WorkerError
 from mlserver.handlers import ModelRepositoryHandlers
+from mlserver.repository import SchemalessModelRepository
 from mlserver.settings import ModelSettings, ModelParameters
 from mlserver.types import RepositoryIndexRequest, State
 
@@ -316,6 +318,59 @@ async def test_load_not_found(
 ):
     with pytest.raises(ModelNotFound):
         await model_repository_handlers.load("not-existing")
+
+
+@pytest.mark.parametrize("invalid", ["truncated", "schema"])
+async def test_partial_discovery_preserves_committed_version(tmp_path, invalid):
+    # A malformed file and a schema failure both hide version 2 from a
+    # best-effort listing. Neither authorizes pruning. Removing the file
+    # afterward gives a complete scan and must still retire version 2.
+    def write(name, version):
+        path = tmp_path / name / version / "model-settings.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "implementation": "tests.fixtures.SumModel",
+                    "parameters": {"version": version},
+                }
+            )
+        )
+        return path
+
+    write("target", "1")
+    path = write("target", "2")
+    write("other", "1")
+    registry = MultiModelRegistry()
+    repository = SchemalessModelRepository(str(tmp_path))
+    handlers = ModelRepositoryHandlers(repository, registry)
+    await handlers.load("target")
+    previous = await registry.get_model("target")
+    sibling = await registry.get_model("target", "1")
+    assert previous.version == "2"
+    if invalid == "schema":
+        settings = json.loads(path.read_text())
+        settings["parameters"]["preparation_thread"] = {}
+        path.write_text(json.dumps(settings))
+    else:
+        path.write_text('{"name":')
+    assert await handlers.load("other")
+    with pytest.raises(ModelLoadError, match="incomplete"):
+        await handlers.load("target")
+    assert previous.ready
+    assert await registry.get_model("target") is previous
+    assert await registry.get_model("target", "2") is previous
+    assert await registry.get_model("target", "1") is sibling
+    rows = await handlers.index(RepositoryIndexRequest(include_registry_models=True))
+    assert any(
+        row.name == "target" and row.version == "2" and row.state == State.READY
+        for row in rows
+    )
+    path.unlink()
+    assert await handlers.load("target")
+    assert (await registry.get_model("target")).version == "1"
+    assert not previous.ready
 
 
 async def test_load_removes_stale_models(

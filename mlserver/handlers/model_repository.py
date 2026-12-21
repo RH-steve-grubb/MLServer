@@ -5,7 +5,8 @@ from ..utils import defer_cancellation, with_operation_lock
 from ..settings import ModelSettings, DEFAULT_MODEL_OPERATION_TIMEOUT
 from ..registry import MultiModelRegistry
 from ..repository import ModelRepository
-from ..errors import ModelNotFound, ModelUnloadError
+from ..repository.repository import IncompleteModelList
+from ..errors import ModelLoadError, ModelNotFound, ModelUnloadError
 from ..types import (
     RepositoryIndexRequest,
     RepositoryIndexResponse,
@@ -36,7 +37,8 @@ class ModelRepositoryHandlers:
         # Get models from repository (on disk)
         repository_model_settings = await self._repository.list()
 
-        self._model_registry.forget_missing_load_failures(repository_model_settings)
+        if not isinstance(repository_model_settings, IncompleteModelList):
+            self._model_registry.forget_missing_load_failures(repository_model_settings)
 
         if payload.include_registry_models:
             # Get all models from registry
@@ -129,7 +131,28 @@ class ModelRepositoryHandlers:
         except ModelNotFound:
             self._model_registry.forget_missing_load_failures([], name=name)
             raise
-        self._model_registry.forget_missing_load_failures(all_model_settings, name=name)
+        if isinstance(all_model_settings, IncompleteModelList):
+            # A failed read can hide a committed version. Check its original
+            # source before replacing any sibling, even if the broken file no
+            # longer contains a readable name. Other models can still load.
+            try:
+                current = await self._model_registry.get_models(name)
+            except ModelNotFound:
+                current = []
+            versions = {settings.version for settings in all_model_settings}
+            for model in current:
+                source = model.settings._source
+                if source in all_model_settings.failed_paths or (
+                    source is None and model.version not in versions
+                ):
+                    raise ModelLoadError(
+                        f"Cannot reload model '{name}' from an incomplete repository "
+                        "scan. Check the model settings and retry."
+                    )
+        else:
+            self._model_registry.forget_missing_load_failures(
+                all_model_settings, name=name
+            )
 
         loaded_versions = set()
         for model_settings in all_model_settings:
