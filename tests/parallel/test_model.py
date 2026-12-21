@@ -1,13 +1,17 @@
+import asyncio
+
 import pytest
 
 from collections.abc import AsyncGenerator
 
-from mlserver.errors import MLServerError
+from mlserver.errors import MLServerError, ModelDraining
+from mlserver.handlers import DataPlane
 from mlserver.handlers.custom import get_custom_handlers
 from mlserver.types import InferenceRequest, MetadataModelResponse
 from mlserver.model import MLModel
 from mlserver.settings import ModelSettings
 from mlserver.parallel.pool import InferencePool
+from mlserver.registry import MultiModelRegistry
 
 from ..fixtures import ErrorModel
 
@@ -74,6 +78,51 @@ async def test_metadata_cached(
     assert metadata_1 == expected_metadata
     assert metadata_2 == expected_metadata
     send_stub.assert_called_once()
+
+
+@pytest.mark.usefixtures("prometheus_registry")
+@pytest.mark.parametrize("transport", ["queue", "zmq"])
+async def test_metadata_during_worker_swap(settings, sum_model_settings, transport):
+    # Stop old cleanup after frontend publication, while the worker still
+    # serves the first platform. Neither lookup may dispatch metadata in
+    # this interval. Otherwise even a late reply can fill the new cache.
+    settings.parallel_workers = 1
+    settings.parallel_inference_transport = transport
+    pool = InferencePool(settings)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_before_swap(model):
+        if model.settings.platform == "first":
+            entered.set()
+            await release.wait()
+        return model
+
+    registry = MultiModelRegistry(
+        on_model_load=[pool.load_model],
+        on_model_unload=[pause_before_swap, pool.unload_model],
+    )
+    plane = DataPlane(settings, registry, inference_metrics=False)
+    first = sum_model_settings.model_copy(update={"platform": "first"})
+    second = first.model_copy(update={"platform": "second"})
+    reload_task = None
+    try:
+        await pool.start()
+        await registry.load(first)
+        reload_task = asyncio.create_task(registry.load(second))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert not await plane.model_ready(first.name)
+        for version in (None, first.version):
+            with pytest.raises(ModelDraining):
+                await plane.model_metadata(first.name, version)
+        release.set()
+        await reload_task
+        assert await plane.model_ready(first.name)
+        assert (await plane.model_metadata(first.name)).platform == "second"
+    finally:
+        release.set()
+        if reload_task:
+            await asyncio.gather(reload_task, return_exceptions=True)
+        await pool.close()
 
 
 async def test_custom_handlers(sum_model: MLModel):

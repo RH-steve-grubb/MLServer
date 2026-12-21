@@ -24,6 +24,7 @@ from ..inference_lifetime import (
     own_inference_task,
 )
 from ..context import model_context
+from ..errors import ModelDraining
 from ..settings import Settings
 from ..registry import MultiModelRegistry
 from ..types import (
@@ -201,6 +202,11 @@ class DataPlane:
         self, name: str, version: str | None = None
     ) -> MetadataModelResponse:
         model = await self._model_registry.get_model(name, version)
+        # The new wrapper is visible before workers switch generations.
+        # Block dispatch here so even a reply arriving after confirmation
+        # cannot cache the previous worker schema on the new wrapper.
+        if model._pending_worker_swaps:
+            raise ModelDraining(model.name, model.version)
         # TODO: Make await optional for sync methods
         with model_context(model.settings):
             return await model.metadata()
