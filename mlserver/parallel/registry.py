@@ -608,9 +608,9 @@ class InferencePoolRegistry:
                 timeout=self._settings.model_operation_timeout,
             )
             failures.extend(
-                task.exception()
+                failure
                 for task in done
-                if not task.cancelled() and task.exception() is not None
+                if not task.cancelled() and (failure := task.exception()) is not None
             )
             if pending:
                 failures.append(
