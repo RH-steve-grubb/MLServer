@@ -26,11 +26,8 @@ class Shape:
         return self._shape[self.batch_axis]
 
     @batch_size.setter
-    def batch_size(self, new_size: int) -> int:
-        self._shape.pop(self.batch_axis)
-        self._shape.insert(self.batch_axis, new_size)
-
-        return new_size
+    def batch_size(self, new_size: int) -> None:
+        self._shape[self.batch_axis] = new_size
 
     @property
     def elem_size(self) -> int:
