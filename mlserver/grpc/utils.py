@@ -13,6 +13,7 @@ from ..errors import (
     MLServerError,
     ModelDraining,
 )
+from ..parallel.errors import NoWorkersAvailable
 
 
 STATUS_CODE_MAPPING = {
@@ -43,7 +44,9 @@ def to_metadata(headers: dict[str, str]) -> tuple[tuple[str, str], ...]:
 def _grpc_status_code(err: MLServerError):
     if isinstance(err, (InferenceOverloaded, InferencePayloadTooLarge)):
         return grpc.StatusCode.RESOURCE_EXHAUSTED
-    if isinstance(err, ModelDraining):
+    # Recovery can withdraw every worker while a loaded model stays in
+    # the registry. No execution was dispatched in this case.
+    if isinstance(err, (ModelDraining, NoWorkersAvailable)):
         return grpc.StatusCode.UNAVAILABLE
     return STATUS_CODE_MAPPING.get(err.status_code, grpc.StatusCode.UNKNOWN)
 

@@ -5,7 +5,7 @@ from time import monotonic
 from asyncio import Future, Queue, Task
 from contextlib import aclosing
 from functools import partial, wraps
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from fastapi import status
@@ -222,7 +222,7 @@ class AdaptiveBatcher:
                 if future is not None and not future.done():
                     future.set_exception(err)
 
-    async def _batch_requests(self) -> AsyncIterator[BatchedRequests]:
+    async def _batch_requests(self) -> AsyncGenerator[BatchedRequests, None]:
         while not self._requests.empty():
             to_batch: dict[str, InferenceRequest] = {}
             pending: dict[str, InferenceRequest] | None = None

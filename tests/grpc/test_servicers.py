@@ -91,6 +91,31 @@ async def test_model_infer(
     assert prediction.outputs[0].contents == expected
 
 
+async def test_infer_while_pool_routing_is_withdrawn(
+    inference_service_stub, inference_pool_registry, model_infer_request
+):
+    # Pause routing as during worker reconciliation. Clients should see
+    # temporary unavailability on both RPCs, then get a correct response
+    # using the same channel once the workers are eligible again.
+    dispatcher = inference_pool_registry._default_pool._dispatcher
+    workers = dispatcher.pause_routing()
+    try:
+        with pytest.raises(grpc.aio.AioRpcError) as unary:
+            await inference_service_stub.ModelInfer(model_infer_request, timeout=5)
+        assert unary.value.code() == grpc.StatusCode.UNAVAILABLE
+        with pytest.raises(grpc.aio.AioRpcError) as stream:
+            await inference_service_stub.ModelStreamInfer(
+                iter([model_infer_request]), timeout=5
+            ).read()
+        assert stream.value.code() == grpc.StatusCode.UNAVAILABLE
+    finally:
+        for worker in workers.values():
+            dispatcher.on_worker_ready(worker)
+
+    response = await inference_service_stub.ModelInfer(model_infer_request, timeout=5)
+    assert response.outputs[0].contents.int64_contents == [6]
+
+
 async def test_model_infer_fp16_round_trip(inference_service_stub):
     values = np.array([[1.5, 2.5, 3.5]], dtype=np.float16)
     request = pb.ModelInferRequest(
