@@ -71,6 +71,7 @@ class OnnxModel(MLModel):
     inputs by name.
     """
 
+    _model: ort.InferenceSession | CudaGraphSession | None
     _onnx_settings: OnnxSettings | None = None
 
     def __init__(self, settings: ModelSettings):
@@ -389,6 +390,11 @@ class OnnxModel(MLModel):
         Raises:
             InferenceError: If the model has no outputs or inference fails.
         """
+        # The session is absent until load publishes it and None after unload.
+        # Check before validating named outputs against the session metadata.
+        if not hasattr(self, "_model") or self._model is None:
+            raise InferenceError("ONNX model is not loaded")
+        payload = self._check_request(payload)
         if not self._output_names:
             raise InferenceError("ONNX model has no outputs")
 
@@ -434,7 +440,6 @@ class OnnxModel(MLModel):
         Returns:
             The inference response with model outputs.
         """
-        payload = self._check_request(payload)
         outputs = self._get_model_outputs(payload)
 
         return InferenceResponse(

@@ -19,6 +19,7 @@ async def test_load_with_providers(model_settings: ModelSettings):
     model.ready = await model.load()
 
     assert model.ready
+    assert model._model is not None
     assert "CPUExecutionProvider" in model._model.get_providers()
 
 

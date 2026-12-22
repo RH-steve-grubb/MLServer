@@ -5,7 +5,9 @@ import pytest
 
 from mlserver_onnx import OnnxModel
 from mlserver_onnx.onnx import WELLKNOWN_MODEL_FILENAMES
+from mlserver.errors import InferenceError
 from mlserver.settings import ModelSettings
+from mlserver.types import InferenceRequest, RequestOutput
 
 
 def test_load(model: OnnxModel):
@@ -23,6 +25,27 @@ async def test_unload(model: OnnxModel):
     assert model._model is None
     assert model._output_names == []
     assert model._input_names == []
+
+
+async def test_predict_requires_loaded_session(
+    model_settings: ModelSettings, inference_request: InferenceRequest
+) -> None:
+    # A named output normally requires metadata from the loaded session. Check
+    # both sides of a real load so validation cannot mask a missing session.
+    model = OnnxModel(model_settings)
+    inference_request.outputs = [RequestOutput(name="output")]
+    with pytest.raises(InferenceError, match="ONNX model is not loaded"):
+        await model.predict(inference_request)
+
+    await model.load()
+    try:
+        response = await model.predict(inference_request)
+        assert response.outputs[0].name == "output"
+    finally:
+        await model.unload()
+
+    with pytest.raises(InferenceError, match="ONNX model is not loaded"):
+        await model.predict(inference_request)
 
 
 @pytest.mark.parametrize("fname", WELLKNOWN_MODEL_FILENAMES)

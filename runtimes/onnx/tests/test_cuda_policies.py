@@ -99,6 +99,7 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
     )
     try:
         assert await model.load()
+        assert model._model is not None
         assert model._model.get_providers()[0] == "CUDAExecutionProvider"
         options = model._model.get_provider_options()["CUDAExecutionProvider"]
         assert int(options["device_id"]) == cuda_device_id
@@ -120,10 +121,13 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
             # cause replay to use the previous request's contents.
             tensor[:] = np.arange(4, dtype=np.float32) + offset
             outputs = model._model.run(None, {"input": tensor})
+            linear, shifted = outputs
+            assert isinstance(linear, np.ndarray)
+            assert isinstance(shifted, np.ndarray)
             expected = tensor @ weights
-            np.testing.assert_allclose(outputs[0], expected, rtol=1e-5, atol=1e-5)
-            np.testing.assert_allclose(outputs[1], expected + 1, rtol=1e-5, atol=1e-5)
-            saved.append((outputs, [value.copy() for value in outputs]))
+            np.testing.assert_allclose(linear, expected, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(shifted, expected + 1, rtol=1e-5, atol=1e-5)
+            saved.append((outputs, [linear.copy(), shifted.copy()]))
 
             response = await model.predict(
                 InferenceRequest(
@@ -150,6 +154,7 @@ async def test_cuda_policies_replay_fresh_inputs_and_preserve_outputs(
                 )
         for outputs, copies in saved:
             for array, copy in zip(outputs, copies):
+                assert isinstance(array, np.ndarray)
                 np.testing.assert_array_equal(array, copy)
     finally:
         await model.unload()

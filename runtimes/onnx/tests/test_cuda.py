@@ -98,6 +98,7 @@ async def test_cuda_device_available():
 
 async def test_cuda_provider_active(cuda_model: OnnxModel):
     """Session actually uses CUDAExecutionProvider when loaded."""
+    assert cuda_model._model is not None
     active = cuda_model._model.get_providers()
     assert "CUDAExecutionProvider" in active
 
@@ -176,6 +177,7 @@ async def test_cuda_provider_with_device_id(model_uri: str):
     model.ready = await model.load()
     try:
         assert model.ready
+        assert model._model is not None
         assert "CUDAExecutionProvider" in model._model.get_providers()
     finally:
         await model.unload()
@@ -230,6 +232,7 @@ async def test_invalid_device_id_falls_back_to_cpu(model_uri: str):
     model.ready = await model.load()
     try:
         assert model.ready
+        assert model._model is not None
         active = model._model.get_providers()
         assert "CPUExecutionProvider" in active
         assert "CUDAExecutionProvider" not in active
@@ -312,6 +315,7 @@ async def test_cuda_only_provider(model_uri: str):
     model.ready = await model.load()
     try:
         assert model.ready
+        assert model._model is not None
         active = model._model.get_providers()
         assert active[0] == "CUDAExecutionProvider"
     finally:

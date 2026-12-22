@@ -42,6 +42,7 @@ async def _record_first_prediction(model: MLModel) -> MLModel:
     async def record(request: InferenceRequest) -> InferenceResponse:
         response = await predict(request)
         session = model._model
+        assert session is not None
         settings = session.get_session_options()
         receipt = {
             "pid": pid,
@@ -221,6 +222,7 @@ async def test_invalid_graph_replacement_preserves_original(
     original = await registry.load(original_settings)
     try:
         assert isinstance(original, OnnxModel) and original.ready
+        assert original._model is not None
         assert original._model.get_providers()[0] == provider
         before = await original.predict(inference_request)
 
@@ -270,9 +272,9 @@ async def test_cpu_host_fallback_policy(
     registry = MultiModelRegistry()
     model = await registry.load(model_settings)
     try:
-        assert isinstance(model, OnnxModel) and model._model.get_providers() == [
-            "CPUExecutionProvider"
-        ]
+        assert isinstance(model, OnnxModel)
+        assert model._model is not None
+        assert model._model.get_providers() == ["CPUExecutionProvider"]
         response = await model.predict(inference_request)
         np.testing.assert_allclose(
             response.outputs[0].data.root,
